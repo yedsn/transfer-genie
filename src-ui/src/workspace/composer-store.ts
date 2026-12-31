@@ -80,6 +80,7 @@ function saveSnapshot(next: ComposerState) {
 }
 
 function applyState(next: ComposerState) {
+  const previousId = ccore.getActiveDraft(state)?.id || "";
   next.panes.forEach(core.normalizePaneVisibility);
   state.panes = next.panes;
   state.layout = next.layout;
@@ -87,7 +88,9 @@ function applyState(next: ComposerState) {
   state.layoutTree = next.layoutTree;
   state.activePaneId = next.activePaneId;
   state.detachedTabs = next.detachedTabs || [];
-  (window as any).transferGeniePlugins?.setComposerDraft?.(ccore.getActiveDraft(state)?.id || '');
+  const currentId = ccore.getActiveDraft(state)?.id || "";
+  (window as any).transferGeniePlugins?.setComposerDraft?.(currentId);
+  if (previousId !== currentId) window.dispatchEvent(new CustomEvent("transfer-genie:active-draft", { detail: currentId }));
 }
 
 function commit(next: ComposerState) {
@@ -127,6 +130,7 @@ export function attachDraftState(current: ComposerState, tabId: string, destinat
 }
 
 function prepareRestoredState(restored: ComposerState) {
+  ccore.restoreDraftSequence(restored);
   const first = restored.panes[0];
   if (!first) return { ...ccore.createInitialComposer(), detachedTabs: restored.detachedTabs } as ComposerState;
   if (first.tabs.length === 0) {
@@ -357,7 +361,7 @@ export const composerStore = {
   getActiveDraft() {
     const d = this.activeDraft;
     if (!d) return null;
-    return { text: d.text, format: d.format, id: d.id };
+    return { text: d.text, format: d.format, id: d.id, sourceRef: d.sourceRef };
   },
   clearActiveDraftAfterSend() { commit(ccore.clearActiveDraftAfterSend(state)); },
 

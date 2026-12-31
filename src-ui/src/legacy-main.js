@@ -1,3 +1,4 @@
+import { finishInlineSend, hydrateInlineImages, inlineSendParameters, invalidateInlineImages } from './workspace/inline-image-ui';
 import { legacyFeedbackTargets, listenBotChat, noteBotCall } from './plugins/plugin-store';
 
 const tauri = window.__TAURI__ || {};
@@ -1158,6 +1159,50 @@ if (markMessageConfirmButton) {
 }
 
 let selectedFiles = [];
+const draftSendInputs = new Map();
+const draftsSending = new Set();
+let composerInputDraftId = '';
+
+function currentComposerInput() {
+  return {
+    files: selectedFiles,
+    marked: composerMarkEnabled,
+    selectedTags: [...composerSelectedTagIds],
+    deletedTags: [...composerDeletedTagIds],
+    createdTags: composerCreatedTags,
+    dueDate: getComposerMarkDueDate(),
+  };
+}
+
+function switchComposerInput(id) {
+  if (id === composerInputDraftId) return;
+  draftSendInputs.set(composerInputDraftId, currentComposerInput());
+  composerInputDraftId = id;
+  const input = draftSendInputs.get(id);
+  selectedFiles = input?.files || [];
+  composerMarkEnabled = !!input?.marked;
+  composerSelectedTagIds.clear();
+  composerDeletedTagIds.clear();
+  input?.selectedTags.forEach(tag => composerSelectedTagIds.add(tag));
+  input?.deletedTags.forEach(tag => composerDeletedTagIds.add(tag));
+  composerCreatedTags = input?.createdTags || [];
+  if (composerMarkDueDateInput) composerMarkDueDateInput.value = input?.dueDate || '';
+  renderSelectedFiles();
+  renderComposerMarkTagList();
+}
+
+function markedOptionsForDraft(id) {
+  if (id === composerInputDraftId) return getComposerMarkedOptions();
+  const input = draftSendInputs.get(id);
+  if (!input) return {};
+  return {
+    marked: input.marked,
+    dueDate: input.marked ? input.dueDate : null,
+    selectedTagIds: input.selectedTags.filter(id => !input.deletedTags.includes(id) && !input.createdTags.some(tag => tag.id === id)),
+    createdTags: input.createdTags.map(tag => ({ name: tag.name, selected: input.selectedTags.includes(tag.id) })),
+    deletedTagIds: input.deletedTags,
+  };
+}
 
 let refreshTimer = null;
 let activeRefreshIntervalSecs = 5;
@@ -9706,7 +9751,7 @@ function renderPreviewContent(message) {
       messagePreviewBody.appendChild(holder);
       window.editormd.markdownToHTML(uniqueId, {
         markdown: message.content || '',
-        htmlDecode: 'style,script,iframe',
+        htmlDecode: false,
         emoji: true,
         taskList: true,
         tex: false,
@@ -9715,6 +9760,7 @@ function renderPreviewContent(message) {
       });
       // Inject extras
       injectMarkdownExtras(holder);
+      hydrateInlineImages(holder, { filename: message.filename });
     } else {
       messagePreviewBody.classList.remove('is-markdown');
       const textBlock = document.createElement('div');
@@ -10120,6 +10166,7 @@ function renderMessages(messages, options = {}) {
         markdownRenderQueue.push({
           id: uniqueId,
           content: viewModel.bodyText,
+          filename: message.filename,
         });
       } else {
         body.textContent = isBodyTruncated
@@ -10764,7 +10811,7 @@ function renderMessages(messages, options = {}) {
         try {
           window.editormd.markdownToHTML(item.id, {
             markdown: item.content,
-            htmlDecode: "style,script,iframe",
+            htmlDecode: false,
             emoji: true,
             taskList: true,
             tex: false, 
@@ -10775,6 +10822,7 @@ function renderMessages(messages, options = {}) {
           // Inject extras (copy buttons, save image buttons)
           const container = document.getElementById(item.id);
           injectMarkdownExtras(container);
+          if (container) hydrateInlineImages(container, { filename: item.filename });
         } catch (e) {
           console.error("Failed to render markdown for", item.id, e);
           const el = document.getElementById(item.id);
@@ -12085,6 +12133,9 @@ function applySettings(settings) {
   if (previousActiveEndpointId !== activeEndpointId) {
     mediaSession?.stop('endpoint-change');
     closeMessagePreview();
+    invalidateInlineImages();
+    window.dispatchEvent(new Event("transfer-genie:inline-image-scope-changed"));
+    draftSendInputs.clear();
     resetComposerMarkDraft();
   } else {
     renderComposerMarkTagList();
@@ -12900,7 +12951,7 @@ async function restoreWebdav() {
   }
 }
 
-async function sendText() {
+async function sendText(detachedDraft) {
   if (!invoke) {
     setErrorStatus('未检测到 Tauri API，请检查 app.withGlobalTauri 设置');
     return;
@@ -12908,12 +12959,12 @@ async function sendText() {
 
   let text = '';
   const cw = window.transferGenieComposer;
-  const usesWorkspaceComposer = !!(cw && cw.isActive && cw.isActive() && cw.getActiveDraft);
+  const usesWorkspaceComposer = !!detachedDraft || !!(cw && cw.isActive && cw.isActive() && cw.getActiveDraft);
   let sendingDraft = null;
   if (usesWorkspaceComposer) {
-    const draft = cw.getActiveDraft();
+    const draft = detachedDraft || cw.getActiveDraft();
     sendingDraft = draft ? { ...draft } : null;
-    if (draft && draft.format) currentFormat = draft.format;
+    if (!detachedDraft && draft && draft.format) currentFormat = draft.format;
     text = draft ? (draft.text || '') : '';
   } else if (currentFormat === 'markdown' && mdEditor) {
     text = mdEditor.getMarkdown();
@@ -12921,29 +12972,36 @@ async function sendText() {
     text = textInput.value;
   }
 
-  if (!text.trim() && window.transferGeniePlugins?.state?.references?.length) text = '处理引用的消息';
-  if (!text.trim() && selectedFiles.length === 0) {
-    return;
-  }
-
+  const draftId = sendingDraft?.id || '';
+  const draftInput = draftId === composerInputDraftId ? currentComposerInput() : draftSendInputs.get(draftId);
+  const filesToUpload = [...(draftInput?.files || [])];
+  if (draftsSending.has(draftId)) return;
   if (!getActiveEndpoint()) {
-    setErrorStatus('请先选择存储空间');
+    const message = '请先选择存储空间';
+    if (detachedDraft) throw new Error(message);
+    setErrorStatus(message);
     return;
   }
-
-  let activeMarkedOptions = cloneComposerMarkedOptions(getComposerMarkedOptions());
-  const textToSend = text;
+  const endpoint = getCurrentEndpointMeta().endpointId;
+  const checkEndpoint = () => {
+    if (getCurrentEndpointMeta().endpointId !== endpoint) throw new Error('存储空间已切换，请切回原空间后重试');
+  };
+  const initialMarkedOptions = cloneComposerMarkedOptions(markedOptionsForDraft(draftId));
+  let activeMarkedOptions = initialMarkedOptions;
   let pluginDraft;
   try {
-    pluginDraft = window.transferGeniePlugins?.getCallContext?.(textToSend) || {};
+    if (!text.trim() && window.transferGeniePlugins?.getCallContext?.(undefined, draftId)?.references?.length) text = '处理引用的消息';
+    pluginDraft = window.transferGeniePlugins?.getCallContext?.(text, draftId) || {};
   } catch (error) {
+    if (detachedDraft) throw error;
     setErrorStatus(error.message || String(error));
     return;
   }
+  if (!text.trim() && filesToUpload.length === 0) return;
   const pluginDraftScope = window.transferGeniePlugins?.state?.scope;
-  const pluginDraftIdentity = window.transferGeniePlugins?.getDraftIdentity?.();
-  const formatToSend = currentFormat === 'markdown' ? 'markdown' : 'text';
-  const filesToUpload = [...selectedFiles];
+  const textToSend = text;
+  const formatToSend = (sendingDraft?.format || currentFormat) === 'markdown' ? 'markdown' : 'text';
+  draftsSending.add(draftId);
 
   const applySuccessfulSendResult = (result) => {
     activeMarkedOptions = {
@@ -12982,25 +13040,26 @@ async function sendText() {
     }
   }
 
-  selectedFiles = [];
-  renderSelectedFiles();
-  resetComposerMarkDraft();
   renderCurrentMessageView();
   forceScrollMessageListToBottom();
 
-  void (async () => {
-    let hadSendFailure = false;
+  const execution = (async () => {
+    let sendFailure;
     if (textToSend.trim()) {
       try {
+        const imageOptions = await inlineSendParameters(textToSend, formatToSend, sendingDraft?.sourceRef, sendingDraft?.id);
+        checkEndpoint();
         const result = await invoke('send_text', {
           text: textToSend,
           format: formatToSend,
           ...pluginDraft,
+          ...imageOptions,
           markedOptions: activeMarkedOptions,
         });
+        finishInlineSend(sendingDraft?.id, imageOptions.clientId);
         const isBotCall = !!pluginDraft.targetBotInstanceId;
         if (isBotCall) noteBotCall(result?.filename, pluginDraft.targetBotInstanceId, pluginDraftScope);
-        if (pluginDraftIdentity === window.transferGeniePlugins?.getDraftIdentity?.()) window.transferGeniePlugins?.clearCallContext?.(pluginDraft, pluginDraftScope);
+        window.transferGeniePlugins?.clearCallContext?.(pluginDraft, pluginDraftScope, draftId);
         if (isBotCall) {
           pendingSends.delete(pendingTextFilename);
           void loadMessages({ checkNew: true, botUpdate: true });
@@ -13024,7 +13083,7 @@ async function sendText() {
           });
         }, 1000);
       } catch (error) {
-        hadSendFailure = true;
+        sendFailure = error;
         if (pendingTextFilename && pendingSends.has(pendingTextFilename)) {
           pendingSends.set(pendingTextFilename, {
             ...pendingSends.get(pendingTextFilename),
@@ -13037,10 +13096,11 @@ async function sendText() {
       }
     }
 
-    if (filesToUpload.length > 0) {
+    if (!sendFailure && filesToUpload.length > 0) {
       for (const path of filesToUpload) {
         let clientId = null;
         try {
+            checkEndpoint();
             clientId = `upload-${Date.now()}-${Math.random().toString(16).slice(2)}`;
             const originalName = path.split(/[/\\]/).pop() || path;
             const endpointMeta = getCurrentEndpointMeta();
@@ -13067,13 +13127,17 @@ async function sendText() {
               renderCurrentMessageView();
               renderUploadTasks();
             }
+            const remaining = draftId === composerInputDraftId ? selectedFiles : draftSendInputs.get(draftId)?.files;
+            const index = remaining?.indexOf(path) ?? -1;
+            if (index >= 0) remaining.splice(index, 1);
+            if (draftId === composerInputDraftId) renderSelectedFiles();
             applySuccessfulSendResult(result);
             if (!usesWorkspaceComposer) exitComposerFullscreenAfterSendSuccess();
             await loadMessages({ scrollToBottom: true });
             await loadPersistedUploadHistory({ silent: true });
             setSuccessStatus('发送成功');
         } catch (error) {
-            hadSendFailure = true;
+            sendFailure = error;
             if (clientId) {
               pendingUploads.delete(clientId);
               renderCurrentMessageView();
@@ -13084,15 +13148,21 @@ async function sendText() {
       }
     }
 
-    if (!hadSendFailure) {
-      setSuccessStatus('发送成功');
-      if (sendingDraft) cw.promptCloseSentDraft?.(sendingDraft);
+    if (sendFailure) throw sendFailure;
+    if (JSON.stringify(cloneComposerMarkedOptions(markedOptionsForDraft(draftId))) === JSON.stringify(initialMarkedOptions)) {
+      if (draftId === composerInputDraftId) resetComposerMarkDraft();
+      else if (!draftSendInputs.get(draftId)?.files.length) draftSendInputs.delete(draftId);
     }
-  })();
+    setSuccessStatus('发送成功');
+    if (sendingDraft && !detachedDraft) cw.promptCloseSentDraft?.(sendingDraft);
+    return true;
+  })().finally(() => draftsSending.delete(draftId));
+  if (detachedDraft) return execution;
+  void execution.catch(() => undefined);
 }
 
 async function selectFiles() {
-  let clientId = null;
+  const draftId = composerInputDraftId;
   try {
     if (!invoke) {
       setErrorStatus('未检测到 Tauri API，请检查 app.withGlobalTauri 设置');
@@ -13111,12 +13181,10 @@ async function selectFiles() {
       return;
     }
     const paths = Array.isArray(selected) ? selected : [selected];
-    for (const path of paths) {
-        if (path && !selectedFiles.includes(path)) {
-            selectedFiles.push(path);
-        }
-    }
-    renderSelectedFiles();
+    const files = draftId === composerInputDraftId ? selectedFiles : draftSendInputs.get(draftId)?.files;
+    if (!files) return;
+    for (const path of paths) if (path && !files.includes(path)) files.push(path);
+    if (draftId === composerInputDraftId) renderSelectedFiles();
   } catch (error) {
     setErrorStatus(`选择文件失败：${error}`);
   }
@@ -13826,7 +13894,7 @@ if (transferTabUploadsButton) {
 if (transferClearButton) {
   transferClearButton.addEventListener('click', clearCurrentTransferList);
 }
-sendTextButton.addEventListener('click', sendText);
+sendTextButton.addEventListener('click', () => { void sendText(); });
 if (speechToTextButton) {
   // Keep the composer editor focused when dictation is started with the mouse.
   speechToTextButton.addEventListener('mousedown', (event) => event.preventDefault());
@@ -15853,15 +15921,9 @@ window.transferGenieLegacyFullscreen = {
 window.transferGenieSendHotkey = sendHotkey;
 window.transferGenieShortcutsEnabled = currentSettingsFormState.shortcutsEnabled !== false;
 window.transferGenieSendActiveDraft = function () { sendText(); };
-window.transferGenieSendDetachedDraft = async function (draft) {
-  if (!getActiveEndpoint()) throw new Error('请先选择存储空间');
-  const text = draft?.text || '';
-  if (!text.trim()) return;
-  const format = normalizeEditorFormat(draft.format);
-  await invoke('send_text', { text, format });
-  window.transferGenieComposer?.promptCloseSentDraft?.({ id: draft.id, text, format });
-  await loadMessages({ checkNew: true });
-};
+window.transferGenieSendDetachedDraft = sendText;
+window.addEventListener('transfer-genie:active-draft', event => switchComposerInput(event.detail));
+switchComposerInput(window.transferGenieComposer?.getActiveDraft?.()?.id || '');
 
 if (feedContent) {
   feedContent.addEventListener(
@@ -16367,6 +16429,12 @@ if (listen) {
     const payload = event.payload || {};
     const paths = payload.paths || [];
     if (paths.length === 0) return;
+    const position = payload.position;
+    if (position) {
+      const detail = { paths, x: position.x / window.devicePixelRatio, y: position.y / window.devicePixelRatio, handled: false };
+      window.dispatchEvent(new CustomEvent('transfer-genie:inline-image-drop', { detail }));
+      if (detail.handled) return;
+    }
     
     for (const filePath of paths) {
       await sendFileByPath(filePath);
@@ -16486,6 +16554,7 @@ document.addEventListener('keydown', (event) => {
 });
 
 document.addEventListener('paste', async (event) => {
+  if (event.defaultPrevented) return;
   // 如果在输入框中粘贴文本，不处理
   if (event.target === textInput && !event.clipboardData.files.length) {
     return;

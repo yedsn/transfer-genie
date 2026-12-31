@@ -8,6 +8,16 @@ try {
   page.setDefaultTimeout(10000);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
+  await page.addInitScript(() => {
+    window.inlineImports = [];
+    window.__TAURI__ = { core: { invoke: async (command, args) => {
+      if (command === 'inline_image_scope') return 'preview-image-scope';
+      if (command === 'import_inline_image') { window.inlineImports.push(args.id); return {}; }
+      if (command === 'preview_inline_image' && window.inlineImports.includes(args.id)) return { mime: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==' };
+      if (command === 'list_plugins' || command === 'list_bot_instances') return [];
+      return null;
+    } } };
+  });
   await page.goto((process.env.MOBILE_PREVIEW_URL || 'http://127.0.0.1:7120') + '/?mobile-preview=1');
   await page.getByRole('button', { name: '添加附件', exact: true }).click();
   assert.equal(await page.locator('.mobile-attachment-menu').count(), 1);
@@ -52,7 +62,8 @@ try {
   assert.ok(await draftStatus.evaluate(el => el.classList.contains('is-error')));
   await page.evaluate(() => { document.querySelector('.mobile-shell').__vueParentComponent.setupState.state.composer.draftStatus = 'saved'; });
   const tools = page.getByRole('toolbar', { name: 'Markdown 格式工具', exact: true });
-  assert.equal(await tools.getByRole('button').count(), 12);
+  assert.equal(await tools.getByRole('button').count(), 13);
+  assert.ok(await tools.getByRole('button', { name: '插入图片', exact: true }).isVisible());
   const toolbarGeometry = await tools.evaluate(el => ({ x: el.getBoundingClientRect().x, width: el.getBoundingClientRect().width, radius: getComputedStyle(el).borderRadius, border: getComputedStyle(el).borderTopWidth, padding: getComputedStyle(el).padding, firstButtonX: el.querySelector('button').getBoundingClientRect().x }));
   assert.deepEqual(toolbarGeometry, { x: 0, width: 390, radius: '0px', border: '0px', padding: '0px', firstButtonX: 0 }, 'toolbar and its buttons are straight-edged and flush with the screen');
   const dockedGeometry = await tools.boundingBox();
@@ -128,6 +139,28 @@ try {
   assert.equal(await editor.count(), 1, 'mark dialog keeps the live editor mounted');
   await page.getByRole('button', { name: '关闭编辑标记', exact: true }).click();
   assert.equal(await source(), beforeMark);
+  await load('before after');
+  await select('p', 7);
+  await editor.evaluate(el => {
+    const clipboard = new DataTransfer();
+    clipboard.items.add(new File(['fixture-a'], 'first.png', { type: 'image/png' }));
+    clipboard.items.add(new File(['fixture-b'], 'second.png', { type: 'image/png' }));
+    el.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: clipboard }));
+  });
+  await editor.locator('img[alt="second.png"]').waitFor();
+  assert.match(await source(), /before .*first\.png.*second\.png.*after/);
+  assert.equal(await page.evaluate(() => window.inlineImports.length), 2);
+  await editor.locator('img[alt="first.png"]').click();
+  await page.getByRole('button', { name: '编辑说明', exact: true }).click();
+  await page.getByRole('textbox', { name: '图片说明', exact: true }).fill('第一张');
+  await page.getByRole('button', { name: '保存说明', exact: true }).click();
+  await editor.locator('img[alt="第一张"]').waitFor();
+  assert.match(await source(), /!\[第一张\]/);
+  await editor.locator('img[alt="第一张"]').click();
+  await page.getByRole('button', { name: '删除图片', exact: true }).click();
+  assert.equal(await editor.locator('img[alt="第一张"]').count(), 0);
+  await tools.getByRole('button', { name: '撤销', exact: true }).click();
+  assert.equal(await editor.locator('[data-inline-image]').count(), 2);
   let imageRequests = 0;
   page.on('request', request => { if (request.url().startsWith('https://tracking.invalid/')) imageRequests++; });
   await load('![private](https://tracking.invalid/image.png)\n\n<script>window.__unsafe = 1</script>\n\n| A | B |\n| --- | --- |\n| 1 | 2 |');
@@ -162,5 +195,5 @@ try {
   await tools.evaluate(el => { el.scrollLeft = 0; });
   if (process.env.MARKDOWN_EDITOR_SCREENSHOT) await page.screenshot({ path: process.env.MARKDOWN_EDITOR_SCREENSHOT });
   assert.deepEqual(errors, []);
-  console.log('mobile WYSIWYG passed: full-screen, separate plus menu, 12 tools, live input rules, selection, undo/redo, list indentation, safe links/HTML/images, GFM table, source preservation and mark underlay');
+  console.log('mobile WYSIWYG passed: full-screen, separate plus menu, 13 tools, live input rules, selection, undo/redo, list indentation, safe links/HTML/images, GFM table, source preservation and mark underlay');
 } finally { await browser.close(); }

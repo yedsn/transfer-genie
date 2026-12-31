@@ -1359,7 +1359,10 @@ export function useMobileController() {
         await plugins?.setScope?.([state.activeProfile?.id,state.account?.userId,currentSpace.value?.id].map(value => value || '').join(':'));
         const pluginDraft = plugins?.getCallContext?.(text) || {};
         const pluginDraftScope = plugins?.state?.scope;
-        const sent = await api().message.sendText({ text, format: state.composer.format, markedOptions, clientId: state.composer.textClientId, ...pluginDraft });
+        const images = state.composer.format === "markdown" && text.includes("transfer-genie-attachment://")
+          ? await (await import("../workspace/inline-image-ui")).inlineSendParameters(text, state.composer.format, undefined, undefined, state.composer.textClientId)
+          : {};
+        const sent = await api().message.sendText({ text, format: state.composer.format, markedOptions, clientId: state.composer.textClientId, ...pluginDraft, ...images });
         plugins?.clearCallContext?.(pluginDraft, pluginDraftScope);
         if (generation !== viewGeneration) return false;
         if (pluginDraft.targetBotInstanceId) {
@@ -1971,6 +1974,7 @@ export function useMobileController() {
         while (feedQueued && !disposed && state.boot === "ready") {
           feedQueued = false;
           await refreshAfterForeground();
+          window.dispatchEvent(new Event("transfer-genie:inline-images-synced"));
         }
       } finally { feedRefreshing = false; }
     };

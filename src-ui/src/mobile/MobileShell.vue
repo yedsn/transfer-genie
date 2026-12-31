@@ -1589,7 +1589,7 @@ onBeforeUnmount(() => {
                   <strong>{{ message.title }}</strong
                   ><span v-if="message.marked" class="mobile-pin-dot"></span>
                 </div>
-                <MobileText v-if="message.body" :text="message.body" :format="message.format" />
+                <MobileText v-if="message.body" :text="message.body" :format="message.format" :filename="message.filename" />
                 <small v-if="message.meta" class="mobile-file-meta">{{
                   message.meta
                 }}</small
@@ -1684,7 +1684,7 @@ onBeforeUnmount(() => {
                   <span v-if="item.kind === 'video'" aria-label="视频">▶</span>
                 </span>
                 <strong v-if="item.kind !== 'text'">{{ item.title }}</strong>
-                <MobileMarkedExcerpt v-if="item.body" :text="item.body" :format="item.format" />
+                <MobileMarkedExcerpt v-if="item.body" :text="item.body" :format="item.format" :filename="item.filename" />
                 <strong v-else-if="item.kind === 'text'">{{ item.title }}</strong>
                 <small><span v-for="tag in state.tags.filter((tag) => item.tagIds.includes(tag.id))" :key="tag.id">{{ tag.name }}</span><span v-if="!item.tagIds.length">未分类</span><i></i>{{ item.dueDate || "无截止日期" }}</small>
               </button>
@@ -2505,7 +2505,7 @@ onBeforeUnmount(() => {
             ><strong>{{ selectedMessage.title }}</strong
             ><small>{{ selectedMessage.meta }}</small>
           </div>
-          <MobileText v-if="selectedMessage?.body" class="mobile-detail-copy" :text="selectedMessage.body" :format="selectedMessage.format" />
+          <MobileText v-if="selectedMessage?.body" class="mobile-detail-copy" :text="selectedMessage.body" :format="selectedMessage.format" :filename="selectedMessage.filename" />
           <ReferencePreview v-if="selectedMessage" :filename="selectedMessage.filename" references-only />
           <div
             v-if="selectedMessage && selectedMessage.kind !== 'text'"

@@ -14,8 +14,20 @@ pub const HISTORY_TAGS_PATH: &str = "history/tags.json";
 const HISTORY_INDEX_VERSION: u8 = 1;
 const HISTORY_CACHE_METADATA: &str = "history-cache-metadata.json";
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct InlineImage {
+    pub id: uuid::Uuid,
+    pub(crate) name: String,
+    pub(crate) mime: String,
+    pub(crate) extension: String,
+    pub(crate) size: u64,
+    pub(crate) digest: String,
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct HistoryEntry {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) attachments: Vec<InlineImage>,
     pub filename: String,
     pub sender: String,
     pub timestamp_ms: i64,
@@ -66,6 +78,23 @@ pub struct LoadedHistory {
 pub struct HistoryMutationResult {
     pub all_entries: Vec<HistoryEntry>,
     pub touched_paths: Vec<String>,
+}
+
+pub(crate) fn read_backup_history<R: std::io::Read + std::io::Seek>(archive: &mut zip::ZipArchive<R>) -> Result<Vec<HistoryEntry>, String> {
+    fn read<R: std::io::Read + std::io::Seek, T: serde::de::DeserializeOwned>(archive: &mut zip::ZipArchive<R>, path: &str) -> Result<T, String> {
+        let file = archive.by_name(path).map_err(|error| format!("备份缺少 {path}: {error}"))?;
+        serde_json::from_reader(file).map_err(|error| format!("备份无法读取 {path}: {error}"))
+    }
+    if archive.file_names().any(|path| path == HISTORY_INDEX_PATH) {
+        let index: HistoryIndex = read(archive, HISTORY_INDEX_PATH)?;
+        let mut entries = Vec::new();
+        for shard in index.shards {
+            entries.extend(read::<_, HistoryShard>(archive, &shard.path)?.entries);
+        }
+        Ok(entries)
+    } else {
+        read(archive, LEGACY_HISTORY_PATH)
+    }
 }
 
 pub type HistoryEntryTarget = (String, i64);
@@ -925,6 +954,7 @@ mod tests {
     #[test]
     fn history_entry_json_round_trip_preserves_fields() {
         let entries = vec![HistoryEntry {
+            attachments: Vec::new(),
             filename: "1700000000000__Alice__12345678__message.txt".to_string(),
             sender: "Alice".to_string(),
             timestamp_ms: 1_700_000_000_000,
@@ -998,6 +1028,7 @@ mod tests {
 
     fn sample_entry(filename: &str, timestamp_ms: i64) -> HistoryEntry {
         HistoryEntry {
+            attachments: Vec::new(),
             filename: filename.to_string(),
             sender: "Alice".to_string(),
             timestamp_ms,

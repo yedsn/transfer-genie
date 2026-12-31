@@ -16,6 +16,14 @@
 
   function nextDraftTitle() { seq += 1; return "草稿 " + seq; }
   function resetSeq() { seq = 0; }
+  function restoreDraftSequence(state) {
+    function reserve(tab) {
+      var match = /^草稿 (\d+)$/.exec(tab.title || "");
+      if (match) seq = Math.max(seq, Number(match[1]));
+    }
+    state.panes.forEach(function (pane) { pane.tabs.forEach(reserve); });
+    (state.detachedTabs || []).forEach(function (entry) { reserve(entry.tab); });
+  }
 
   function createDraft(spec) {
     spec = spec || {};
@@ -273,6 +281,7 @@
     countNonEmptyTabs: countNonEmptyTabs,
     nonEmptyTabsOutsidePane: nonEmptyTabsOutsidePane,
     resetSeq: resetSeq,
+    restoreDraftSequence: restoreDraftSequence,
   };
 
   globalScope.transferGenieComposerCore = api;

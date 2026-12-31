@@ -397,6 +397,29 @@ function onPaneDrop(event: DragEvent, paneId: string) {
   hoverZone.value[paneId] = "";
   ctx.payload = null;
 }
+function trackDesktopTabPointer(event: PointerEvent, tabId: string) {
+  if (!canDetach || event.pointerType !== "mouse" || event.button !== 0 || (event.target as Element)?.closest(".cw-tab-close")) return;
+  cancelNativeDrag?.();
+  const startX = event.screenX;
+  const startY = event.screenY;
+  let moved = false;
+  const move = (next: PointerEvent) => {
+    moved ||= Math.hypot(next.screenX - startX, next.screenY - startY) >= 5;
+  };
+  window.addEventListener("pointermove", move, true);
+  cancelNativeDrag = captureWindowDrag(point => {
+    moved ||= point.outsideMain;
+  }, point => {
+    window.removeEventListener("pointermove", move, true);
+    cancelNativeDrag = undefined;
+    if (point?.outsideMain && (moved || sortableDrag?.tabId === tabId)) detachDesktopDraft(tabId, point);
+    if (!point || point.outsideMain) {
+      sortableDrag = null;
+      hoverZone.value = {};
+    }
+  });
+}
+
 function onSortableStart(event: SortableEvent) {
   sortableDrag = null;
   const tabId = (event.item as HTMLElement).dataset.tabId || "";
@@ -405,17 +428,6 @@ function onSortableStart(event: SortableEvent) {
   const tab = composerStore.getDraft(tabId);
   if (!tab || !paneId || sourceIndex == null) return;
   sortableDrag = { tabId, sourcePaneId: paneId, sourceIndex, target: null };
-  if (canDetach) {
-    cancelNativeDrag?.();
-    cancelNativeDrag = captureWindowDrag(() => {}, point => {
-      cancelNativeDrag = undefined;
-      if (point?.outsideMain) detachDesktopDraft(tabId, point);
-      if (!point || point.outsideMain) {
-        sortableDrag = null;
-        hoverZone.value = {};
-      }
-    });
-  }
   const ctx = (window as any).transferGenieComposerDragCtx;
   const drag = (window as any).transferGenieWorkspaceDrag;
   ctx.payload = drag.createTabDragPayload(tab, paneId);
@@ -439,10 +451,6 @@ function onSortableEnd(event: SortableEvent) {
   sortableDrag = null;
   ctx.payload = null;
   hoverZone.value = {};
-  const original = (event as SortableEvent & { originalEvent?: MouseEvent }).originalEvent;
-  if (original && original.clientX >= 0 && original.clientX < window.innerWidth && original.clientY >= 0 && original.clientY < window.innerHeight) {
-    cancelNativeDrag?.();
-  }
   if (dragSession?.target?.kind === "pane") {
     const { paneId, zone } = dragSession.target;
     if (zone === "center") composerStore.moveDraft(dragSession.tabId, paneId);
@@ -798,6 +806,7 @@ onUnmounted(() => {
             class="cw-tab"
             :class="{ 'is-active': tab.id === paneById(paneId)?.activeTabId, 'is-incoming-before': incomingDrop.target?.anchorId === tab.id && !incomingDrop.target?.after, 'is-incoming-after': incomingDrop.target?.anchorId === tab.id && incomingDrop.target?.after }"
             :data-tab-id="tab.id"
+            @pointerdown="trackDesktopTabPointer($event, tab.id)"
             type="button"
             @click="switchDraft(paneId, tab.id)"
             @contextmenu="onTabContextMenu($event, tab, paneId)"

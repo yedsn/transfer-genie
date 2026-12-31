@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { composerStore } from "./composer-store";
 import type { DraftFormat, DraftTab } from "./composer-store";
+import { hydrateInlineImages, imageFiles, imageMarkup, importInlineImage, inlineScope, invalidateInlineImages, supportedImagePath } from "./inline-image-ui";
 
 const props = defineProps<{
   draft: DraftTab;
@@ -19,6 +20,10 @@ function setDraftText(text: string) {
 const isMarkdown = computed(() => props.draft.format === "markdown");
 const textEl = ref<HTMLTextAreaElement | null>(null);
 const mdWrap = ref<HTMLElement | null>(null);
+const imageError = ref("");
+let previewRefresh = 0;
+let previewObserver: MutationObserver | undefined;
+let disposeFileDrop: (() => void) | undefined;
 const aiBusy = ref(false);
 const aiError = ref("");
 type SubmenuSide = "left" | "right";
@@ -648,6 +653,69 @@ function replaceEditorSelection(text: string) {
   setTimeout(() => textarea?.setSelectionRange(start + text.length, start + text.length), 0);
 }
 
+async function insertImages(files: Array<File | string>, insertion?: { line: number; ch: number }) {
+  const cm = editor?.cm;
+  if (!cm || !files.length || componentDisposed) return;
+  const resolvingScope = inlineScope();
+  const images = files.map(file => ({ file, id: crypto.randomUUID(), alt: typeof file === "string" ? file.split(/[/\\]/).pop() || "图片" : file.name || "图片" }));
+  const markdown = images.map(image => imageMarkup(image.id, image.alt)).join("\n\n");
+  if (insertion) cm.replaceRange(markdown, insertion, insertion, "+input");
+  else cm.replaceSelection(markdown, "end", "+input");
+  setDraftText(cm.getValue());
+  const scope = await resolvingScope;
+  await Promise.all(images.map(async ({ file, id }) => {
+    try { await importInlineImage(file, scope, id); }
+    catch (reason) { imageError.value = String(reason); }
+  }));
+  previewRefresh++;
+  refreshImagePreview();
+}
+
+function refreshImagePreview() {
+  const container = mdWrap.value?.querySelector(".editormd-preview-container");
+  if (container) hydrateInlineImages(container, { filename: props.draft.sourceRef || undefined, draft: true, refresh: previewRefresh });
+}
+
+function refreshImageScope() {
+  if (mdWrap.value) invalidateInlineImages(mdWrap.value);
+  refreshImagePreview();
+}
+
+async function chooseImages() {
+  try {
+    const paths = await (window as any).__TAURI__?.dialog?.open?.({ multiple: true, filters: [{ name: "图片", extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"] }] });
+    if (!paths || componentDisposed) return;
+    await insertImages(Array.isArray(paths) ? paths : [paths]);
+  } catch (reason) { imageError.value = String(reason); }
+}
+
+function pasteImages(event: ClipboardEvent) {
+  if (!isMarkdown.value) return;
+  const files = imageFiles(event.clipboardData?.files);
+  if (!files.length) return;
+  event.preventDefault();
+  event.stopPropagation();
+  void insertImages(files).catch(reason => { imageError.value = String(reason); });
+}
+
+function dropImages(event: DragEvent) {
+  const files = imageFiles(event.dataTransfer?.files);
+  if (!files.length) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const position = editor?.cm?.coordsChar({ left: event.clientX, top: event.clientY }, "window");
+  void insertImages(files, position).catch(reason => { imageError.value = String(reason); });
+}
+
+function acceptDroppedPaths(paths: string[], x: number, y: number) {
+  const files = paths.filter(supportedImagePath);
+  if (!isMarkdown.value || !mdWrap.value?.contains(document.elementFromPoint(x, y))) return false;
+  if (files.length !== paths.length) imageError.value = "其他文件请使用附件入口";
+  const position = editor?.cm?.coordsChar({ left: x, top: y }, "window");
+  void insertImages(files, position).catch(reason => { imageError.value = String(reason); });
+  return true;
+}
+
 async function copyEditorSelection() {
   const selected = editorMenu.value?.selectionText || getEditorSelectionText();
   if (!selected) return;
@@ -850,6 +918,9 @@ function initMarkdown() {
   const draftId = props.draft.id;
   mdWrap.value.id = editorId;
   mdWrap.value.removeAttribute("data-markdown-ready");
+  previewObserver?.disconnect();
+  previewObserver = new MutationObserver(refreshImagePreview);
+  previewObserver.observe(mdWrap.value, { childList: true, subtree: true });
   try {
     const instance = (window as any).editormd(editorId, {
       width: "100%",
@@ -891,6 +962,8 @@ function refreshMarkdownLayout(fullscreen = isComposerFullscreen()) {
 }
 
 function destroyMarkdown() {
+  previewObserver?.disconnect();
+  previewObserver = undefined;
   markdownBindGeneration += 1;
   if (markdownBindTimer !== null) window.clearTimeout(markdownBindTimer);
   markdownBindTimer = null;
@@ -911,8 +984,16 @@ function destroyMarkdown() {
 }
 
 onMounted(() => {
+  window.addEventListener("transfer-genie:inline-image-scope-changed", refreshImageScope);
+  window.addEventListener("focus", refreshImageScope);
   if (isMarkdown.value) initMarkdown();
   registerFocus();
+  const drop = (event: Event) => {
+    const detail = (event as CustomEvent).detail;
+    if (detail && !detail.handled) detail.handled = acceptDroppedPaths(detail.paths, detail.x, detail.y);
+  };
+  window.addEventListener("transfer-genie:inline-image-drop", drop);
+  disposeFileDrop = () => window.removeEventListener("transfer-genie:inline-image-drop", drop);
   syncSendHotkey();
   syncShortcutsEnabled();
   sendHotkeyListener = (event: Event) => {
@@ -963,7 +1044,10 @@ watch(() => props.draft.text, (text) => {
   syncMarkdownTextFromDraft(text || "");
 });
 onBeforeUnmount(() => {
+  window.removeEventListener("transfer-genie:inline-image-scope-changed", refreshImageScope);
+  window.removeEventListener("focus", refreshImageScope);
   componentDisposed = true;
+  disposeFileDrop?.();
   destroyMarkdown();
   if (sendHotkeyListener) window.removeEventListener("transfer-genie:send-hotkey-change", sendHotkeyListener as EventListener);
   if (shortcutsEnabledListener) window.removeEventListener("transfer-genie:shortcuts-enabled-change", shortcutsEnabledListener as EventListener);
@@ -996,7 +1080,7 @@ function setFormat(format: DraftFormat) {
       </div>
       <span v-if="aiError" class="cw-ai-error">{{ aiError }}</span>
     </div>
-    <div v-if="isMarkdown" class="cw-md-wrap" ref="mdWrap" @focusin="onActivated" @focusout="unregisterFocusIfOutsideEditor" @contextmenu="onEditorContextMenu"></div>
+    <div v-if="isMarkdown" class="cw-md-wrap" ref="mdWrap" @focusin="onActivated" @focusout="unregisterFocusIfOutsideEditor" @contextmenu="onEditorContextMenu" @paste.capture="pasteImages" @dragover="($event.dataTransfer?.types.includes('Files')) && $event.preventDefault()" @drop.capture="dropImages"></div>
     <textarea
       v-else
       class="cw-textarea"
@@ -1180,6 +1264,8 @@ function setFormat(format: DraftFormat) {
       </div>
     </div>
     <div class="cw-editor-foot">
+      <button v-if="isMarkdown" type="button" class="cw-btn" @pointerdown.prevent @click="chooseImages">插入图片</button>
+      <span v-if="imageError" class="cw-ai-error" role="alert">{{ imageError }}</span>
       <div class="cw-fmt-toggle">
         <div class="cw-fmt-indicator" :class="{ 'is-md': isMarkdown }"></div>
         <label class="cw-fmt-tab" :class="{ 'is-active': !isMarkdown }">

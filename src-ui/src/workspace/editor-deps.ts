@@ -1,3 +1,5 @@
+import { wireDesktopImageRenderer } from "./inline-image-ui";
+
 function loadLegacyScript(src: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const script = document.createElement("script");
@@ -23,4 +25,5 @@ export async function loadLegacyEditorDeps() {
   await loadLegacyScript("lib/editor.md/lib/flowchart.min.js");
   await loadLegacyScript("lib/editor.md/lib/jquery.flowchart.min.js");
   await loadLegacyScript("lib/editor.md/editormd.min.js");
+  wireDesktopImageRenderer();
 }

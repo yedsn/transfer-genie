@@ -137,7 +137,7 @@ export function listenBotChat(onMessagesChanged: () => void): Promise<() => void
     });
   });
 }
-function draftKey() { return 'tg-plugin-draft:' + pluginState.scope + (composerDraft ? ':draft:' + composerDraft : ''); }
+function draftKey(id = composerDraft) { return 'tg-plugin-draft:' + pluginState.scope + (id ? ':draft:' + id : ''); }
 function restoreDraft() {
   Object.assign(downloadDraft, { route: 'default', enabled: false, ordinal: 0 });
   pluginState.references=[]; pluginState.target=''; pluginState.mentionText='';
@@ -191,33 +191,39 @@ export function selectBot(id: string, mentionText?: string, ordinal = 0) {
 }
 export function selectDownloadRoute(route: string) { downloadDraft.route = route; saveDraft(); }
 
-export function mentionOffset(text: string, label = pluginState.mentionText) {
+export function mentionOffset(text: string, label = pluginState.mentionText, ordinal = downloadDraft.ordinal) {
   if (!label) return -1;
   let index = -label.length;
-  for (let i = 0; i <= downloadDraft.ordinal; i++) {
+  for (let i = 0; i <= ordinal; i++) {
     index = text.indexOf(label, index + label.length);
     if (index < 0) break;
   }
   return index;
 }
 type CallContext = { references: any[]; targetBotInstanceId: string | null; downloadRoute?: string; mentionText?: string; mentionStart?: number };
-export function getCallContext(text?: string): CallContext {
-  const context = { references: JSON.parse(JSON.stringify(pluginState.references)), targetBotInstanceId: pluginState.target || null };
-  if (!context.targetBotInstanceId || !downloadDraft.enabled) return context;
-  const mentionText = pluginState.mentionText;
+function readCallDraft(id: string) {
+  if (id === composerDraft) return { references: pluginState.references, target: pluginState.target, mentionText: pluginState.mentionText, download: downloadDraft };
+  return JSON.parse(localStorage.getItem(draftKey(id)) || '{}');
+}
+export function getCallContext(text?: string, id = composerDraft): CallContext {
+  const draft = readCallDraft(id);
+  const context = { references: JSON.parse(JSON.stringify(draft.references || [])), targetBotInstanceId: draft.target || null };
+  if (!context.targetBotInstanceId || !draft.download?.enabled) return context;
+  const mentionText = draft.mentionText || '';
   let serializedMention = mentionText;
-  let mentionStart = text === undefined ? -1 : mentionOffset(text);
-  // Markdown serializers may escape punctuation within device names.
+  let mentionStart = text === undefined ? -1 : mentionOffset(text, mentionText, draft.download.ordinal);
   if (text !== undefined && mentionStart < 0) {
     serializedMention = mentionText.replace(/[\\`*_{}\[\]()<>#+\-.!|]/g, '\\$&');
-    mentionStart = mentionOffset(text, serializedMention);
+    mentionStart = mentionOffset(text, serializedMention, draft.download.ordinal);
   }
   if (text !== undefined && mentionStart < 0) throw new Error('下载机器人提及已变化，请重新选择');
-  return { ...context, downloadRoute: downloadDraft.route, mentionText: serializedMention, mentionStart };
+  return { ...context, downloadRoute: draft.download.route, mentionText: serializedMention, mentionStart };
 }
-export function clearCallContext(sent?: ReturnType<typeof getCallContext>, sentScope?: string) {
-  const current = getCallContext();
-  if (sent && (sentScope !== pluginState.scope || sent.targetBotInstanceId !== current.targetBotInstanceId || sent.downloadRoute !== current.downloadRoute || JSON.stringify(sent.references) !== JSON.stringify(current.references))) return;
+export function clearCallContext(sent?: CallContext, sentScope?: string, id = composerDraft) {
+  if (sentScope !== undefined && sentScope !== pluginState.scope) return;
+  const current = getCallContext(undefined, id);
+  if (sent && (sent.targetBotInstanceId !== current.targetBotInstanceId || sent.downloadRoute !== current.downloadRoute || JSON.stringify(sent.references) !== JSON.stringify(current.references))) return;
+  if (id !== composerDraft) { localStorage.removeItem(draftKey(id)); return; }
   pluginState.references = []; selectBot('');
 }
 export function getDraftIdentity() { return composerDraft; }

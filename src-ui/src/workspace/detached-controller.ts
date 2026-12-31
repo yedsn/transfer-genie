@@ -9,7 +9,7 @@ export const canDetach = nativeWorkspace && /Macintosh|Windows/i.test(navigator.
 type Destination = { paneId: string; anchorId?: string; after?: boolean; zone?: string };
 export type DragPoint = { x: number; y: number; onMain: boolean; outsideMain: boolean; clientX: number; clientY: number; pressed: boolean; cancelled: boolean };
 export const incomingDrop = reactive<{ target: Destination | null }>({ target: null });
-const sessions = new Map<string, { label: string; revision: number }>();
+const sessions = new Map<string, { label: string; revision: number; sending?: boolean; sentRevision?: number }>();
 let operations: Promise<unknown> = Promise.resolve();
 function enqueue(operation: () => Promise<unknown>) {
   operations = operations.then(operation).catch(error => { workspaceStatus.error = String(error); });
@@ -56,7 +56,7 @@ async function closeEditor(label: string) {
 async function openEditor(tab: DraftTab, geometry: DetachedDraft["window"], existing: boolean) {
   const settings = (window as any).transferGenieVue?.store?.settingsForm;
   const label = await editorInvoke("open_desktop_editor", {
-    tab, initialGeometry: geometry,
+    tab, initialGeometry: geometry, fromDrag: !existing,
     settings: { sendHotkey: settings?.sendHotkey, shortcutsEnabled: settings?.shortcutsEnabled },
   });
   try {
@@ -83,7 +83,7 @@ export function detachDesktopDraft(tabId: string, point: DragPoint) {
   });
 }
 
-export async function installDetachedEditors(hitTest: (point: DragPoint) => Destination | null, send: (draft: DraftTab) => Promise<void>) {
+export async function installDetachedEditors(hitTest: (point: DragPoint) => Destination | null, send: (draft: DraftTab) => Promise<boolean>) {
   if (!canDetach) return;
   await Promise.all([
     editorListen("desktop-editor-action", ({ tabId, label, payload }) => {
@@ -116,9 +116,26 @@ export async function installDetachedEditors(hitTest: (point: DragPoint) => Dest
             sessions.delete(tabId);
             await closeEditor(label);
             return;
+          } else if (action === "close-sent") {
+            if (session.sentRevision !== session.revision) throw new Error("草稿已有新修改，已保留标签");
+            if (!await commitWorkspaceTransfer(state => ({ ...state, detachedTabs: state.detachedTabs?.filter(entry => entry.tab.id !== tabId) }))) {
+              throw new Error("关闭草稿失败，请重试");
+            }
+            sessions.delete(tabId);
+            await closeEditor(label);
+            return;
           } else if (action === "send") {
             const entry = detachedById(composerStore.state, tabId);
-            if (entry) await send(entry.tab);
+            if (!entry) throw new Error("草稿已关闭");
+            if (session.sending) throw new Error("该草稿正在发送");
+            const revision = session.revision;
+            session.sending = true;
+            void Promise.resolve().then(() => send({ ...entry.tab })).then(async sent => {
+              if (!sent) throw new Error("没有要发送的内容");
+              session.sentRevision = revision;
+              await reply();
+            }).catch(error => { void reply(String(error)).catch(() => undefined); }).finally(() => { session.sending = false; });
+            return;
           }
           await reply();
         } catch (error) { await reply(String(error)); }

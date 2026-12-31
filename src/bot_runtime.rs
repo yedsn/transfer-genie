@@ -107,6 +107,7 @@ pub async fn send(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -141,6 +142,7 @@ pub async fn send_with_options(
     download_route: Option<String>,
     mention_text: Option<String>,
     mention_start: Option<usize>,
+    inline: Option<crate::inline_images::InlineSend>,
 ) -> Result<crate::SendMessageResult, String> {
     let body = match (&download_route, mention_text, mention_start) {
         (Some(_), Some(mention), Some(offset)) if target.is_some() => {
@@ -154,6 +156,7 @@ pub async fn send_with_options(
     }
     let settings = crate::current_settings(state)?;
     let ctx = crate::resolve_send_target_context(state, &settings)?;
+    if let Some(input) = &inline { crate::inline_images::check_scope(&ctx, input)?; }
     let mut seen = std::collections::HashSet::new();
     references.retain(|reference| seen.insert(reference.filename.clone()));
     for reference in &mut references {
@@ -191,9 +194,10 @@ pub async fn send_with_options(
     )
     .to_string();
     let now = crate::now_ms();
+    let original_name = if inline.is_some() { "message.md" } else { "message.txt" };
     let filename = crate::external_source_filename(
         &settings.sender_name,
-        "message.txt",
+        original_name,
         now,
         &crate::ExternalSourceIdentity {
             kind: "bot-call".into(),
@@ -267,17 +271,22 @@ pub async fn send_with_options(
         }
     }
     let remote_path = crate::filenames::message_remote_path(&filename, now);
+    let inline_images = if let Some(input) = &inline {
+        let id = uuid::Uuid::parse_str(&id).map_err(|e| e.to_string())?;
+        Some(crate::inline_images::prepare_send(state, &ctx, &text, id, input).await?)
+    } else { None };
+    let content = inline_images.as_ref().map(|(body, _)| body).unwrap_or(&text);
     let mut message = crate::db::DbMessage {
         endpoint_id: ctx.profile_id().into(),
         filename: filename.clone(),
         sender: settings.sender_name.clone(),
         timestamp_ms: now,
-        size: text.len() as i64,
+        size: content.len() as i64,
         kind: "text".into(),
-        original_name: "message.txt".into(),
+        original_name: original_name.into(),
         etag: None,
         mtime: None,
-        content: Some(text.clone()),
+        content: Some(content.clone()),
         local_path: None,
         remote_path: Some(remote_path),
         file_hash: None,
@@ -366,6 +375,13 @@ pub async fn send_with_options(
             None,
         )
         .map_err(|e| e.to_string())?;
+        if let (Some((_, images)), crate::storage_provider::ProviderConfig::Supabase(profile)) = (&inline_images, &ctx.provider) {
+            crate::inline_images::enqueue_supabase_images(&tx, state, &ctx, profile, &operation, images)?;
+        }
+    } else if let Some((_, images)) = inline_images {
+        crate::db::upsert_message_in(&tx, &message).map_err(|e| e.to_string())?;
+        tx.execute("UPDATE messages SET message_id=?3,sync_state='pending' WHERE endpoint_id=?1 AND owner_scope='' AND filename=?2", params![ctx.profile_id(), filename, id]).map_err(|e| e.to_string())?;
+        crate::inline_images::enqueue_webdav_images(&tx, &message, images)?;
     } else {
         tx.execute("INSERT INTO messages(endpoint_id,owner_scope,filename,sender,timestamp_ms,size,kind,original_name,content,format,message_id,sync_state,marked,marked_tag_ids,marked_due_date) VALUES(?1,?2,?3,?4,?5,?6,'text','message.txt',?7,?8,?9,'pending',?10,?11,?12)",params![ctx.profile_id(),ctx.owner_scope,filename,message.sender,now,message.size,message.content,message.format,id,message.marked,serde_json::to_string(&message.marked_tag_ids).map_err(|e|e.to_string())?,message.marked_due_date]).map_err(|e|e.to_string())?;
     }
@@ -421,6 +437,8 @@ pub async fn send_with_options(
     }
     if supabase_changes.is_some() {
         crate::notify_supabase_outbox_pending(state);
+    } else if inline.is_some() {
+        crate::signal_sync_loop_reset(state);
     }
     Ok(crate::supabase_send_result(ctx.profile_id(), &message))
 }
@@ -443,7 +461,11 @@ async fn remote_write(
                 )
                 .map_err(|e| e.to_string())?
                 .ok_or("引用消息尚未保存")?;
-                if payload["metadata_only"] != true {
+                let inline = crate::inline_images::webdav_entry(state, &endpoint.id, filename)?;
+                if inline.as_ref().is_some_and(|(_, pending)| *pending) {
+                    return Err("等待图文附件同步".into());
+                }
+                if payload["metadata_only"] != true && inline.is_none() {
                     let path =
                         crate::filenames::message_remote_path(filename, message.timestamp_ms);
                     crate::webdav::upload_file_ensuring_parent(
@@ -455,10 +477,12 @@ async fn remote_write(
                     .await?;
                 }
                 crate::ensure_integration_context(state, ctx)?;
+                let mut entry = crate::message_to_history(&message);
+                if let Some((inline, _)) = inline { entry.attachments = inline.attachments; }
                 let history = crate::history::upsert_history_entries(
                     &state.http,
                     endpoint,
-                    vec![crate::message_to_history(&message)],
+                    vec![entry],
                 )
                 .await?;
                 crate::invalidate_history_cache_for_paths(
@@ -490,7 +514,7 @@ async fn remote_write(
         }
     }
 }
-async fn read_limited_stream(
+pub(crate) async fn read_limited_stream(
     mut stream: std::pin::Pin<
         Box<dyn futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>,
     >,

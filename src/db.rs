@@ -519,6 +519,7 @@ fn ensure_local_first_sync_schema(conn: &Connection) -> rusqlite::Result<()> {
            filename TEXT NOT NULL,
            entry TEXT NOT NULL,
            pending INTEGER NOT NULL,
+           tag_changes TEXT,
            PRIMARY KEY(endpoint_id,filename)
          );
 
@@ -628,6 +629,9 @@ fn ensure_local_first_sync_schema(conn: &Connection) -> rusqlite::Result<()> {
            ON storage_import_batches(source_profile_id,source_owner_scope,
              target_profile_id,target_owner_scope);",
     )?;
+    if !table_columns(conn, "webdav_inline_messages")?.iter().any(|column| column == "tag_changes") {
+        conn.execute("ALTER TABLE webdav_inline_messages ADD COLUMN tag_changes TEXT", [])?;
+    }
     let transfer_item_columns = table_columns(conn, "storage_import_items")?;
     for (name, definition) in [
         ("source_revision", "TEXT"),
@@ -1500,6 +1504,8 @@ pub fn claim_storage_import_outbox_operations(
                  UNION
                  SELECT attachment_operation_id FROM storage_import_items
                    WHERE batch_id=?3 AND attachment_operation_id IS NOT NULL
+                 UNION SELECT image.operation_id FROM sync_outbox image JOIN storage_import_items item
+                   ON item.message_operation_id=image.depends_on_operation_id WHERE item.batch_id=?3
                )
                AND NOT EXISTS (
                  SELECT 1 FROM sync_outbox previous
@@ -2748,6 +2754,7 @@ fn apply_pulled_message(
            ORDER BY remote_revision DESC LIMIT 1
          )
          WHERE endpoint_id=?1 AND owner_scope=?2 AND message_id=?3
+           AND (kind='file' OR transcript_source IS NOT NULL)
            AND EXISTS (
              SELECT 1 FROM attachment_sync
              WHERE endpoint_id=?1 AND owner_scope=?2 AND message_id=?3
@@ -2815,7 +2822,8 @@ fn apply_pulled_attachment(
     )?;
     tx.execute(
         "UPDATE messages SET remote_path=?4
-         WHERE endpoint_id=?1 AND owner_scope=?2 AND message_id=?3",
+         WHERE endpoint_id=?1 AND owner_scope=?2 AND message_id=?3
+           AND (kind='file' OR transcript_source IS NOT NULL)",
         params![
             endpoint_id,
             owner_scope,
@@ -3227,6 +3235,17 @@ pub fn get_attachment_for_message(
         .optional()
 }
 
+pub fn list_attachments_for_message(
+    path: &Path, endpoint_id: &str, owner_scope: &str, message_id: &str,
+) -> rusqlite::Result<Vec<AttachmentSyncRecord>> {
+    let conn = Connection::open(path)?;
+    let mut statement = conn.prepare(&format!(
+        "SELECT {ATTACHMENT_SYNC_SELECT} FROM attachment_sync WHERE endpoint_id=?1 AND owner_scope=?2 AND message_id=?3 AND deleted_at_ms IS NULL"
+    ))?;
+    let rows = statement.query_map(params![endpoint_id, owner_scope, message_id], map_attachment_sync_record)?;
+    rows.collect()
+}
+
 pub fn list_evictable_attachment_messages(
     path: &Path,
     endpoint_id: &str,
@@ -3372,7 +3391,7 @@ pub fn repair_claimed_attachment_object_path(
     )?;
     tx.execute(
         "UPDATE messages SET remote_path=?4
-         WHERE endpoint_id=?1 AND owner_scope=?2 AND message_id=(
+         WHERE endpoint_id=?1 AND owner_scope=?2 AND (kind='file' OR transcript_source IS NOT NULL) AND message_id=(
            SELECT message_id FROM attachment_sync
            WHERE endpoint_id=?1 AND owner_scope=?2 AND attachment_id=?3
          )",
@@ -3490,6 +3509,9 @@ pub fn list_orphan_attachment_candidates(
          WHERE a.endpoint_id=?1 AND a.owner_scope=?2 AND a.deleted_at_ms IS NOT NULL
            AND a.deleted_at_ms<=?3 AND a.object_path IS NOT NULL AND a.object_path<>''
            AND a.upload_state NOT IN ('local','uploading','pending_metadata')
+           AND NOT EXISTS (SELECT 1 FROM sync_outbox o WHERE o.endpoint_id=a.endpoint_id
+             AND o.owner_scope=a.owner_scope AND o.entity_type='message' AND o.entity_id=a.message_id
+             AND o.action='delete' AND o.state NOT IN ('acknowledged','superseded'))
            AND NOT EXISTS (SELECT 1 FROM sync_outbox o WHERE o.endpoint_id=a.endpoint_id
              AND o.owner_scope=a.owner_scope AND o.entity_type='attachment'
              AND o.entity_id=a.attachment_id AND o.state NOT IN ('acknowledged','superseded'))
@@ -3855,6 +3877,8 @@ pub fn cancel_storage_transfer(path: &Path, batch_id: &str, now_ms: i64) -> rusq
            UNION
            SELECT attachment_operation_id FROM storage_import_items
              WHERE batch_id=?1 AND attachment_operation_id IS NOT NULL
+           UNION SELECT image.operation_id FROM sync_outbox image JOIN storage_import_items item
+             ON item.message_operation_id=image.depends_on_operation_id WHERE item.batch_id=?1
          ) AND state NOT IN ('acknowledged','superseded','conflict')",
         params![batch_id, now_ms],
     )?;
@@ -3918,6 +3942,8 @@ pub fn count_pending_import_outbox(path: &Path, batch_id: &str) -> rusqlite::Res
            UNION
            SELECT attachment_operation_id FROM storage_import_items
              WHERE batch_id=?1 AND attachment_operation_id IS NOT NULL
+           UNION SELECT image.operation_id FROM sync_outbox image JOIN storage_import_items item
+             ON item.message_operation_id=image.depends_on_operation_id WHERE item.batch_id=?1
          ) AND outbox.state NOT IN ('acknowledged','superseded','conflict')",
         params![batch_id],
         |row| row.get(0),
@@ -3932,6 +3958,8 @@ pub fn count_import_conflicts(path: &Path, batch_id: &str) -> rusqlite::Result<i
            UNION
            SELECT attachment_operation_id FROM storage_import_items
              WHERE batch_id=?1 AND attachment_operation_id IS NOT NULL
+           UNION SELECT image.operation_id FROM sync_outbox image JOIN storage_import_items item
+             ON item.message_operation_id=image.depends_on_operation_id WHERE item.batch_id=?1
          ) AND outbox.state='conflict'",
         params![batch_id],
         |row| row.get(0),
@@ -4316,6 +4344,7 @@ pub fn apply_imported_tag(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn apply_imported_message(
     path: &Path,
     batch_id: &str,
@@ -4324,6 +4353,19 @@ pub fn apply_imported_message(
     message_operation: &NewOutboxOperation,
     attachment: Option<(&str, &str, Option<&str>, Option<&str>, &NewOutboxOperation)>,
     now_ms: i64,
+) -> rusqlite::Result<()> {
+    apply_imported_message_with(path, batch_id, source_key, message, message_operation, attachment, now_ms, |_| Ok(()))
+}
+
+pub fn apply_imported_message_with(
+    path: &Path,
+    batch_id: &str,
+    source_key: &str,
+    message: &DbMessage,
+    message_operation: &NewOutboxOperation,
+    attachment: Option<(&str, &str, Option<&str>, Option<&str>, &NewOutboxOperation)>,
+    now_ms: i64,
+    stage_images: impl FnOnce(&Connection) -> rusqlite::Result<()>,
 ) -> rusqlite::Result<()> {
     let mut conn = Connection::open(path)?;
     let tx = conn.transaction()?;
@@ -4380,6 +4422,7 @@ pub fn apply_imported_message(
             Some(&message_operation.operation_id),
         )?;
     }
+    stage_images(&tx)?;
     tx.execute(
         "UPDATE storage_import_items SET state='staged',last_error=NULL,updated_at_ms=?4
       WHERE batch_id=?1 AND item_type='message' AND source_key=?2 AND entity_id=?3",
@@ -4387,6 +4430,23 @@ pub fn apply_imported_message(
     )?;
     refresh_import_progress(&tx, batch_id, now_ms)?;
     tx.commit()
+}
+
+pub fn storage_import_operation_in_progress(path: &Path, parent_id: &str) -> rusqlite::Result<bool> {
+    Connection::open(path)?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE (operation_id=?1 OR depends_on_operation_id=?1)
+         AND state NOT IN ('acknowledged','superseded'))", [parent_id], |row| row.get(0),
+    )
+}
+
+pub fn renew_storage_import_message_operation(path: &Path, batch_id: &str, source_key: &str, old_id: &str) -> rusqlite::Result<String> {
+    let conn = Connection::open(path)?;
+    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE operation_id=?1)", [old_id], |row| row.get(0))?;
+    if !exists { return Ok(old_id.to_string()); }
+    let next = uuid::Uuid::new_v4().to_string();
+    conn.execute("UPDATE storage_import_items SET message_operation_id=?4 WHERE batch_id=?1 AND source_key=?2 AND item_type='message' AND message_operation_id=?3",
+        params![batch_id, source_key, old_id, next])?;
+    Ok(next)
 }
 
 pub fn tombstone_messages_and_enqueue(
@@ -4411,6 +4471,18 @@ pub fn tombstone_messages_and_enqueue(
             "UPDATE messages SET deleted_at_ms=?4,sync_state='pending'
              WHERE endpoint_id=?1 AND owner_scope=?2 AND filename=?3",
             params![endpoint_id, owner_scope, filename, deleted_at_ms],
+        )?;
+        tx.execute(
+            "UPDATE sync_outbox SET state='superseded',last_error=NULL,lease_owner=NULL,lease_started_at_ms=NULL,lease_expires_at_ms=NULL,updated_at_ms=?4
+             WHERE endpoint_id=?1 AND owner_scope=?2 AND entity_type='attachment' AND action='upsert'
+               AND state NOT IN ('acknowledged','superseded','conflict') AND entity_id IN (
+                 SELECT attachment_id FROM attachment_sync WHERE endpoint_id=?1 AND owner_scope=?2 AND message_id=?3)",
+            params![endpoint_id, owner_scope, operation.entity_id, deleted_at_ms],
+        )?;
+        tx.execute(
+            "UPDATE attachment_sync SET deleted_at_ms=?4,upload_state='orphaned',updated_at_ms=?4
+             WHERE endpoint_id=?1 AND owner_scope=?2 AND message_id=?3 AND deleted_at_ms IS NULL",
+            params![endpoint_id, owner_scope, operation.entity_id, deleted_at_ms],
         )?;
         enqueue_outbox(&tx, operation)?;
     }
@@ -5688,6 +5760,11 @@ pub fn replace_marked_tags(
 ) -> rusqlite::Result<()> {
     let mut conn = Connection::open(path)?;
     let tx = conn.transaction()?;
+    replace_marked_tags_in(&tx, endpoint_id, tags)?;
+    tx.commit()
+}
+
+pub(crate) fn replace_marked_tags_in(tx: &Connection, endpoint_id: &str, tags: &[MarkedTag]) -> rusqlite::Result<()> {
     tx.execute(
         "DELETE FROM marked_tags WHERE endpoint_id = ?1",
         params![endpoint_id],
@@ -5698,7 +5775,7 @@ pub fn replace_marked_tags(
             params![endpoint_id, tag.id, tag.name],
         )?;
     }
-    tx.commit()
+    Ok(())
 }
 
 pub fn list_marked_tags(path: &Path, endpoint_id: &str) -> rusqlite::Result<Vec<MarkedTag>> {
@@ -5723,7 +5800,7 @@ pub fn prune_messages(path: &Path, endpoint_id: &str, keep: &[String]) -> rusqli
     let conn = Connection::open(path)?;
     if keep.is_empty() {
         conn.execute(
-            "DELETE FROM messages WHERE endpoint_id = ?1",
+            "DELETE FROM messages WHERE endpoint_id = ?1 AND NOT EXISTS (SELECT 1 FROM webdav_inline_messages i WHERE i.endpoint_id=messages.endpoint_id AND i.filename=messages.filename AND i.pending=1)",
             params![endpoint_id],
         )?;
         return Ok(());
@@ -5733,7 +5810,8 @@ pub fn prune_messages(path: &Path, endpoint_id: &str, keep: &[String]) -> rusqli
         .collect::<Vec<_>>()
         .join(",");
     let sql =
-        format!("DELETE FROM messages WHERE endpoint_id = ?1 AND filename NOT IN ({placeholders})");
+        format!("DELETE FROM messages WHERE endpoint_id = ?1 AND filename NOT IN ({placeholders})
+        AND NOT EXISTS (SELECT 1 FROM webdav_inline_messages i WHERE i.endpoint_id=messages.endpoint_id AND i.filename=messages.filename AND i.pending=1)");
     let mut params: Vec<&dyn ToSql> = Vec::with_capacity(keep.len() + 1);
     params.push(&endpoint_id);
     for item in keep {

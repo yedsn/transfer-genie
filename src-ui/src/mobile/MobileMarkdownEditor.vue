@@ -6,13 +6,15 @@ import { gfm } from '@milkdown/kit/preset/gfm';
 import { history } from '@milkdown/kit/plugin/history';
 import { clipboard } from '@milkdown/kit/plugin/clipboard';
 import { $prose, callCommand, replaceAll } from '@milkdown/kit/utils';
-import { Plugin, TextSelection } from '@milkdown/kit/prose/state';
+import { Plugin, NodeSelection, TextSelection } from '@milkdown/kit/prose/state';
 import { Decoration, DecorationSet } from '@milkdown/kit/prose/view';
 import { selectedMention, mentionDeletion } from '../plugins/mention-editor';
 import { downloadDraft, selectBot, pluginState } from '../plugins/plugin-store';
-import { undo, redo } from '@milkdown/kit/prose/history';
+import { closeHistory, undo, redo } from '@milkdown/kit/prose/history';
 import { lift } from '@milkdown/kit/prose/commands';
 import '@milkdown/kit/prose/view/style/prosemirror.css';
+import { hydrateInlineImages, imageFiles, imageSource, imagePlaceholder, importInlineImage, inlineScope } from '../workspace/inline-image-ui';
+import { Fragment } from '@milkdown/kit/prose/model';
 
 const props = defineProps<{ modelValue: string; disabled?: boolean; toolbarTarget?: string; showDismissKeyboard?: boolean }>();
 const emit = defineEmits<{ 'update:modelValue': [value: string]; dismissKeyboard: []; ready: [] }>();
@@ -24,6 +26,10 @@ const active = ref<string[]>([]);
 const linkOpen = ref(false);
 const linkUrl = ref('');
 const linkError = ref('');
+const imageError = ref('');
+const selectedImage = ref<{ position: number; src: string; alt: string }>();
+const editingImageAlt = ref(false);
+const editedImageAlt = ref('');
 let editor: Editor | undefined;
 let destroyed = false;
 let replacing = false;
@@ -40,12 +46,19 @@ const tools = [
   { id: 'quote', label: '引用', glyph: '❝' },
   { id: 'code', label: '代码', glyph: '</>' },
   { id: 'link', label: '链接', glyph: 'link' },
+  { id: 'image', label: '插入图片', glyph: '▧' },
   { id: 'undo', label: '撤销', glyph: 'undo' },
   { id: 'redo', label: '重做', glyph: 'redo' },
 ];
 function updateActive() {
   if (!ready.value || !editor) return;
   const { selection, storedMarks } = editor.ctx.get(editorViewCtx).state;
+  if (selection instanceof NodeSelection && selection.node.type.name === 'image') {
+    selectedImage.value = { position: selection.from, src: selection.node.attrs.src, alt: selection.node.attrs.alt || '' };
+  } else {
+    selectedImage.value = undefined;
+    editingImageAlt.value = false;
+  }
   const marks = storedMarks || selection.$from.marks();
   active.value = marks.map(mark => ({ strong: 'bold', emphasis: 'italic', inlineCode: 'code', link: 'link' }[mark.type.name] || mark.type.name));
   for (let depth = selection.$from.depth; depth > 0; depth--) {
@@ -129,11 +142,20 @@ onMounted(async () => {
         attributes: { role: 'textbox', 'aria-label': '消息内容', 'aria-multiline': 'true', 'data-placeholder': '写下你的想法…', tabindex: '0' },
         // Image nodes retain their Markdown identity without fetching private
         // or tracking URLs. Raw HTML uses Milkdown's inert text node.
-        nodeViews: { image: node => {
-          const dom = document.createElement('span');
-          dom.className = 'mobile-editor-image-placeholder';
-          dom.textContent = `图片 · ${node.attrs.alt || '附件链接'}`;
-          return { dom };
+        nodeViews: { image: (node, view, getPos) => {
+          const wrapper = document.createElement('span');
+          const dom = imagePlaceholder(node.attrs.src, node.attrs.alt || '图片');
+          dom.classList.add('mobile-editor-image-placeholder');
+          wrapper.append(dom);
+          wrapper.addEventListener('click', event => {
+            if (props.disabled || (event.target as Element)?.closest('button')) return;
+            const position = getPos();
+            if (position === undefined) return;
+            event.preventDefault();
+            view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, position)));
+          });
+          queueMicrotask(() => hydrateInlineImages(wrapper, { draft: true }));
+          return { dom: wrapper };
         } },
         handleDOMEvents: { click: (_view, event) => {
           if ((event.target as Element)?.closest('a')) { event.preventDefault(); return true; }
@@ -179,6 +201,7 @@ watch(() => props.disabled, () => {
 function format(id: string) {
   if (!ready.value || !editor || props.disabled) return;
   const view = editor.ctx.get(editorViewCtx);
+  if (id === 'image') { void chooseImages(); return; }
   if (id === 'link') {
     linkSelection = { from: view.state.selection.from, to: view.state.selection.to };
     linkUrl.value = view.state.selection.$from.marks().find(mark => mark.type.name === 'link')?.attrs.href || '';
@@ -203,6 +226,76 @@ function format(id: string) {
     if (command) editor.action(callCommand(command.key));
   }
   updateActive();
+}
+
+async function insertImages(files: Array<File | { path: string; name: string }>, from?: number, to = from) {
+  if (!editor || !files.length || props.disabled || destroyed) return;
+  const view = editor.ctx.get(editorViewCtx);
+  const selection = view.state.selection;
+  const resolvingScope = inlineScope();
+  const images = files.map(file => ({ file, id: crypto.randomUUID(), alt: file.name || '图片' }));
+  const start = Math.min(from ?? selection.from, view.state.doc.content.size);
+  const end = Math.min(to ?? selection.to, view.state.doc.content.size);
+  const nodes = images.map(({ id, alt }) => imageSchema.type(editor!.ctx).create({ src: imageSource(id), alt }));
+  const tr = view.state.tr.setSelection(TextSelection.create(view.state.doc, start, end));
+  tr.replaceWith(start, end, Fragment.fromArray(nodes));
+  view.dispatch(tr.scrollIntoView());
+  const scope = await resolvingScope;
+  await Promise.all(images.map(async ({ file, id }) => {
+    try { await importInlineImage('path' in file ? file.path : file, scope, id); }
+    catch (error) { imageError.value = String(error); }
+  }));
+  if (host.value && !destroyed) hydrateInlineImages(host.value, { scope, draft: true, refresh: Date.now() });
+}
+
+async function chooseImages(replace = selectedImage.value) {
+  if (!editor || props.disabled) return;
+  const view = editor.ctx.get(editorViewCtx);
+  const { from, to } = view.state.selection;
+  const original = view.state.doc;
+  try {
+    const selection = await (window as any).transferGenieApi.mobileIntegration.selectMedia(replace ? 1 : 10);
+    if (destroyed || props.disabled || original !== view.state.doc) return;
+    const items = (selection?.items || []).filter((item: any) => item.mediaType === 'image');
+    await insertImages(items.map((item: any) => ({ path: item.path, name: replace?.alt || item.originalName })), from, to);
+  } catch (error) { if (!/cancel/i.test(String(error))) imageError.value = String(error); }
+}
+
+function editImageAlt() {
+  if (!selectedImage.value) return;
+  editedImageAlt.value = selectedImage.value.alt;
+  editingImageAlt.value = true;
+}
+
+function changeSelectedImage(remove = false) {
+  if (!editor || !selectedImage.value || props.disabled) return;
+  const view = editor.ctx.get(editorViewCtx);
+  const { position, src } = selectedImage.value;
+  const node = view.state.doc.nodeAt(position);
+  if (node?.type.name !== 'image' || node.attrs.src !== src) return;
+  const tr = view.state.tr;
+  if (remove) tr.delete(position, position + node.nodeSize);
+  else tr.setNodeMarkup(position, undefined, { ...node.attrs, alt: editedImageAlt.value });
+  view.dispatch(closeHistory(tr));
+  editingImageAlt.value = false;
+  view.focus();
+}
+
+function pasteImage(event: ClipboardEvent) {
+  const files = imageFiles(event.clipboardData?.files);
+  if (!files.length) return;
+  event.preventDefault();
+  event.stopPropagation();
+  void insertImages(files).catch(error => { imageError.value = String(error); });
+}
+
+function dropImage(event: DragEvent) {
+  const files = imageFiles(event.dataTransfer?.files);
+  if (!files.length) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const point = editor?.ctx.get(editorViewCtx).posAtCoords({ left: event.clientX, top: event.clientY });
+  void insertImages(files, point?.pos).catch(error => { imageError.value = String(error); });
 }
 function closeLink() {
   linkOpen.value = false;
@@ -235,6 +328,17 @@ onBeforeUnmount(() => { destroyed = true; if (ready.value) void editor?.destroy(
       <button type="button" aria-label="取消链接" @click="closeLink">取消</button><button type="submit" :disabled="disabled">确定</button>
       <p v-if="linkError" role="alert">{{ linkError }}</p>
     </form>
+    <div v-if="selectedImage" class="mobile-editor-link-form" aria-label="图片操作">
+      <form v-if="editingImageAlt" @submit.prevent="changeSelectedImage()">
+        <input v-model="editedImageAlt" aria-label="图片说明" :disabled="disabled" />
+        <button type="submit" :disabled="disabled">保存说明</button>
+      </form>
+      <template v-else>
+        <button type="button" :disabled="disabled" @pointerdown.prevent @click="editImageAlt">编辑说明</button>
+        <button type="button" :disabled="disabled" @pointerdown.prevent @click="chooseImages()">替换图片</button>
+        <button type="button" :disabled="disabled" @pointerdown.prevent @click="changeSelectedImage(true)">删除图片</button>
+      </template>
+    </div>
     <div class="mobile-markdown-toolbar" role="toolbar" aria-label="Markdown 格式工具">
       <button v-if="showDismissKeyboard" class="is-dismiss-keyboard" type="button" aria-label="收起键盘" title="收起键盘" @click="emit('dismissKeyboard')">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
@@ -250,6 +354,7 @@ onBeforeUnmount(() => { destroyed = true; if (ready.value) void editor?.destroy(
     </Teleport>
     <p v-if="failed" class="mobile-inline-error" role="status">此内容暂不能以富文本编辑，已保留原文。</p>
     <textarea v-if="failed" ref="fallback" :value="modelValue" :disabled="disabled" aria-label="消息内容" @input="emit('update:modelValue', ($event.target as HTMLTextAreaElement).value)"></textarea>
-    <div ref="host" v-show="!failed" class="mobile-rich-editor-host mobile-markdown" :aria-busy="!ready"></div>
+    <p v-if="imageError" class="mobile-inline-error" role="alert">{{ imageError }}</p>
+    <div ref="host" v-show="!failed" class="mobile-rich-editor-host mobile-markdown" :aria-busy="!ready" @paste.capture="pasteImage" @dragover="($event.dataTransfer?.types.includes('Files')) && $event.preventDefault()" @drop.capture="dropImage"></div>
   </div>
 </template>

@@ -2412,6 +2412,7 @@ async fn refresh_storage_transfer_source(
                 .map(|entry| entry.filename.clone())
                 .collect::<Vec<_>>();
             for entry in loaded.entries {
+                inline_images::record_webdav_images(state, &endpoint.id, &entry)?;
                 let mut message = DbMessage {
                     endpoint_id: endpoint.id.clone(),
                     filename: entry.filename.clone(),
@@ -3057,7 +3058,17 @@ async fn verify_storage_transfer_webdav_target(
                 return Err(format!("WebDAV 目标 history 内容不一致: {target_filename}"));
             }
 
-            let (expected_size, expected_hash) = if item.attachment_id.is_some() {
+            let (expected_size, expected_hash) = if let Some((body, mapping)) = inline_images::transferred_body(source, &item.entity_id) {
+                let actual_ids: HashSet<_> = target_entry.attachments.iter().map(|image| image.id).collect();
+                if actual_ids != mapping.values().copied().collect() || actual_ids.len() != target_entry.attachments.len() {
+                    return Err(format!("WebDAV 目标图片清单不一致: {target_filename}"));
+                }
+                for image in &target_entry.attachments {
+                    let path = inline_images::image_path(&target_filename, image)?;
+                    verify_storage_transfer_webdav_object(state, target, &path, image.size as i64, &image.digest).await?;
+                }
+                (body.len() as i64, format!("{:x}", Sha256::digest(body.as_bytes())))
+            } else if item.attachment_id.is_some() {
                 match item.source_hash.as_deref() {
                     Some(hash) => (item.total_bytes, hash.to_string()),
                     None => {
@@ -3158,19 +3169,29 @@ async fn write_storage_transfer_message_to_webdav(
     if let Some(existing) =
         db::get_message(&state.db_path, &target.id, &filename).map_err(|error| error.to_string())?
     {
-        if storage_transfer_message_matches_with_tags(&existing, source_message, &expected_tag_ids)
+        if inline_images::transferred_body(source_message, &item.entity_id).is_none()
+            && storage_transfer_message_matches_with_tags(&existing, source_message, &expected_tag_ids)
         {
             return Ok("skipped");
         }
     }
     let remote_path = message_remote_path(&filename, source_message.timestamp_ms);
+    let mut content = source_message.content.clone();
+    let mut attachments = Vec::new();
+    if let Some((body, mapping)) = inline_images::transferred_body(source_message, &item.entity_id) {
+        let images = inline_images::transfer_images(state, source, source_session, source_message, &mapping).await?;
+        inline_images::transfer_context(state, &storage_provider::ProviderConfig::Webdav(target.clone()), None)?;
+        for (image, bytes) in images {
+            let path = inline_images::image_path(&filename, &image)?;
+            webdav::upload_file_ensuring_parent(&state.http, target, &path, bytes).await?;
+            verify_storage_transfer_webdav_object(state, target, &path, image.size as i64, &image.digest).await?;
+            attachments.push(image);
+        }
+        content = Some(body);
+    }
     let (size, hash) =
         if source_message.kind == "text" && source_message.transcript_source.is_none() {
-            let bytes = source_message
-                .content
-                .clone()
-                .unwrap_or_default()
-                .into_bytes();
+            let bytes = content.clone().unwrap_or_default().into_bytes();
             webdav::upload_file_ensuring_parent(&state.http, target, &remote_path, bytes.clone())
                 .await?;
             (bytes.len() as i64, format!("{:x}", Sha256::digest(&bytes)))
@@ -3205,7 +3226,7 @@ async fn write_storage_transfer_message_to_webdav(
         original_name: source_message.original_name.clone(),
         etag: None,
         mtime: None,
-        content: source_message.content.clone(),
+        content,
         local_path: None,
         remote_path: Some(remote_path),
         file_hash: Some(hash),
@@ -3221,8 +3242,11 @@ async fn write_storage_transfer_message_to_webdav(
         source_channel_id: source_message.source_channel_id.clone(),
         source_message_id: source_message.source_message_id.clone(),
     };
-    crate::history::upsert_history_entries(&state.http, target, vec![message_to_history(&message)])
-        .await?;
+    let mut entry = message_to_history(&message);
+    entry.attachments = attachments;
+    let result = crate::history::upsert_history_entries(&state.http, target, vec![entry.clone()]).await?;
+    invalidate_history_cache_for_paths(state, &target.id, &result.touched_paths)?;
+    inline_images::record_webdav_images(state, &target.id, &entry)?;
     verify_storage_transfer_webdav_object(
         state,
         target,
@@ -3858,6 +3882,12 @@ async fn import_storage_message_to_supabase(
         source_channel_id: source_message.source_channel_id.clone(),
         source_message_id: source_message.source_message_id.clone(),
     };
+    let inline = inline_images::transferred_body(source_message, &item.entity_id);
+    if let Some((body, _)) = &inline {
+        message.content = Some(body.clone());
+        message.size = body.len() as i64;
+        message.file_hash = Some(format!("{:x}", Sha256::digest(body.as_bytes())));
+    }
     let mut message_base_revision = 0;
     let existing_by_id = db::get_message_by_id_for_scope(
         &state.db_path,
@@ -3891,7 +3921,7 @@ async fn import_storage_message_to_supabase(
         .transpose()?
     };
     if let Some((existing, revision)) = existing {
-        if storage_transfer_message_matches_with_tags(
+        if inline.is_none() && storage_transfer_message_matches_with_tags(
             &existing,
             source_message,
             &message.marked_tag_ids,
@@ -3908,6 +3938,17 @@ async fn import_storage_message_to_supabase(
             .map_err(|error| error.to_string());
         }
         message_base_revision = revision;
+    }
+    let mut inline_images = None;
+    if let Some((_, mapping)) = &inline {
+        let target_context = inline_images::transfer_context(state, &storage_provider::ProviderConfig::Supabase(target.clone()), Some(session))?;
+        // A failed upload is resumed by the existing batch outbox using its staged originals.
+        if db::storage_import_operation_in_progress(&state.db_path, &item.message_operation_id).map_err(|error| error.to_string())? {
+            return Ok(());
+        }
+        let images = inline_images::transfer_images(state, source, source_session, source_message, mapping).await?;
+        inline_images::transfer_context(state, &target_context.provider, Some(session))?;
+        inline_images = Some((target_context.clone(), inline_images::stage_transferred_images(state, &target_context, images)?));
     }
     let mut attachment_data = None;
     if let Some(attachment_id) = item.attachment_id.as_deref() {
@@ -3980,8 +4021,13 @@ async fn import_storage_message_to_supabase(
         message.file_hash = Some(sha256);
         attachment_data = Some((attachment_id.to_string(), object_path, preview_object_path));
     }
+    let message_operation_id = if inline.is_some() && item.state == "error" {
+        db::renew_storage_import_message_operation(&state.db_path, batch_id, &item.source_key, &item.message_operation_id).map_err(|error| error.to_string())?
+    } else {
+        item.message_operation_id.clone()
+    };
     let message_operation = outbox_operation_with_id(
-        &item.message_operation_id,
+        &message_operation_id,
         &target.id,
         &session.user_id,
         "message",
@@ -4027,7 +4073,7 @@ async fn import_storage_message_to_supabase(
     } else {
         None
     };
-    db::apply_imported_message(
+    db::apply_imported_message_with(
         &state.db_path,
         batch_id,
         &item.source_key,
@@ -4045,6 +4091,13 @@ async fn import_storage_message_to_supabase(
             },
         ),
         now_ms(),
+        |tx| {
+            if let Some((context, images)) = inline_images {
+                crate::inline_images::enqueue_supabase_images(tx, state, &context, target, &message_operation, &images)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(error))))?;
+            }
+            Ok(())
+        },
     )
     .map_err(|error| error.to_string())
 }
@@ -4108,12 +4161,18 @@ async fn verify_storage_transfer_supabase_target(
                 &source.marked_tag_ids,
             );
             let target_filename = storage_transfer_target_filename(source, &item.entity_id);
-            let expected_size = if item.attachment_id.is_some() {
+            let inline = inline_images::transferred_body(source, &item.entity_id);
+            let expected_size = if let Some((body, _)) = &inline {
+                body.len() as i64
+            } else if item.attachment_id.is_some() {
                 item.total_bytes
             } else {
                 source.size
             };
-            let expected_file_hash = if item.attachment_id.is_some() {
+            let inline_hash = inline.as_ref().map(|(body, _)| format!("{:x}", Sha256::digest(body.as_bytes())));
+            let expected_file_hash = if inline.is_some() {
+                inline_hash.as_ref()
+            } else if item.attachment_id.is_some() {
                 item.source_hash.as_ref()
             } else {
                 source.file_hash.as_ref()
@@ -4133,7 +4192,7 @@ async fn verify_storage_transfer_supabase_target(
                 ("size", serde_json::json!(expected_size)),
                 ("kind", serde_json::json!(source.kind)),
                 ("original_name", serde_json::json!(source.original_name)),
-                ("content", serde_json::json!(source.content)),
+                ("content", serde_json::json!(inline.as_ref().map(|(body, _)| body).or(source.content.as_ref()))),
                 ("format", serde_json::json!(source.format)),
                 ("file_hash", serde_json::json!(expected_file_hash)),
                 ("legacy_filename", serde_json::json!(target_filename)),
@@ -4160,6 +4219,28 @@ async fn verify_storage_transfer_supabase_target(
                 })
             {
                 return Err(format!("远端消息内容不一致: {}", item.entity_id));
+            }
+
+            if let Some((_, mapping)) = inline {
+                for id in mapping.values() {
+                    let id = id.to_string();
+                    let local = db::get_attachment_sync_record(&state.db_path, &target.id, &session.user_id, &id)
+                        .map_err(|error| error.to_string())?.ok_or("目标图片记录缺失")?;
+                    let snapshot = supabase_sync::fetch_entity_snapshot(&state.http, config, session, "attachment", &id)
+                        .await?.ok_or("远端图片记录缺失")?;
+                    let path = snapshot["object_path"].as_str().ok_or("远端图片路径缺失")?;
+                    let hash = local.sha256.as_deref().ok_or("目标图片校验摘要缺失")?;
+                    if snapshot["message_id"].as_str() != Some(item.entity_id.as_str())
+                        || !snapshot["deleted_at"].is_null() || snapshot["size"].as_i64() != Some(local.size)
+                        || snapshot["sha256"].as_str() != Some(hash) || local.object_path.as_deref() != Some(path) {
+                        return Err(format!("远端图片记录不一致: {id}"));
+                    }
+                    let download = supabase_sync::download_storage_object_stream(&state.http, config, session, path).await?;
+                    let bytes = bot_runtime::read_limited_stream(download.stream, 32 * 1024 * 1024).await?;
+                    if bytes.len() as i64 != local.size || format!("{:x}", Sha256::digest(&bytes)) != hash {
+                        return Err(format!("远端图片原件核验失败: {id}"));
+                    }
+                }
             }
 
             if let Some(attachment_id) = item.attachment_id.as_deref() {
@@ -8977,14 +9058,12 @@ async fn load_and_apply_send_marked_options(
     endpoint: &WebDavEndpoint,
     options: SendMarkedOptionsInput,
 ) -> Result<AppliedSendMarkedOptions, String> {
-    let mut tags =
+    let tags =
         db::list_marked_tags(&state.db_path, &endpoint.id).map_err(|err| err.to_string())?;
-    let deleted_tag_ids = sanitize_deleted_marked_tag_ids(&tags, options.deleted_tag_ids);
-    let deleted_set: HashSet<&str> = deleted_tag_ids.iter().map(String::as_str).collect();
+    let (mut applied, deleted_tag_ids) = prepare_webdav_send_marked_options(tags, options)?;
+    let deleted_set: HashSet<_> = deleted_tag_ids.iter().map(String::as_str).collect();
     let mut cleanup_targets = Vec::new();
-    let tags_changed = !deleted_set.is_empty() || !options.created_tags.is_empty();
     if !deleted_set.is_empty() {
-        tags.retain(|tag| !deleted_set.contains(tag.id.as_str()));
         let marked_messages = db::list_marked_messages(&state.db_path, &endpoint.id, None, None)
             .map_err(|err| err.to_string())?;
         for message in marked_messages {
@@ -9006,6 +9085,14 @@ async fn load_and_apply_send_marked_options(
         }
     }
 
+    applied.cleanup_targets = cleanup_targets;
+    Ok(applied)
+}
+
+fn prepare_webdav_send_marked_options(mut tags: Vec<MarkedTag>, options: SendMarkedOptionsInput) -> Result<(AppliedSendMarkedOptions, Vec<String>), String> {
+    let deleted_tag_ids = sanitize_deleted_marked_tag_ids(&tags, options.deleted_tag_ids);
+    let tags_changed = !deleted_tag_ids.is_empty() || !options.created_tags.is_empty();
+    tags.retain(|tag| !deleted_tag_ids.contains(&tag.id));
     let mut selected_created_tag_ids = Vec::new();
     for created_tag in options.created_tags {
         let normalized = normalize_marked_tag_name(&created_tag.name)?;
@@ -9034,14 +9121,14 @@ async fn load_and_apply_send_marked_options(
         None
     };
 
-    Ok(AppliedSendMarkedOptions {
+    Ok((AppliedSendMarkedOptions {
         marked: options.marked,
         tag_ids: final_tag_ids,
         due_date,
         tags,
         tags_changed,
-        cleanup_targets,
-    })
+        cleanup_targets: Vec::new(),
+    }, deleted_tag_ids))
 }
 
 fn apply_supabase_send_marked_options(
@@ -10806,9 +10893,16 @@ async fn send_text(
     download_route: Option<String>,
     mention_text: Option<String>,
     mention_start: Option<usize>,
+    inline_images: Option<inline_images::InlineSend>,
 ) -> Result<SendMessageResult, String> {
+    if inline_images.is_some() && normalize_send_text_format(format.clone())? != "markdown" {
+        return Err("内嵌图片需要 Markdown 格式".into());
+    }
     if references.as_ref().is_some_and(|r| !r.is_empty()) || target_bot_instance_id.is_some() {
-        return bot_runtime::send_with_options(&state, text, format, references.unwrap_or_default(), target_bot_instance_id, client_id, marked_options, download_route, mention_text, mention_start).await;
+        return bot_runtime::send_with_options(&state, text, format, references.unwrap_or_default(), target_bot_instance_id, client_id, marked_options, download_route, mention_text, mention_start, inline_images).await;
+    }
+    if let Some(images) = inline_images {
+        return inline_images::send(&state, text, client_id, marked_options, images).await;
     }
     send_text_with_client_id_impl(&state, text, format, marked_options, client_id).await
 }
@@ -11224,6 +11318,9 @@ fn delete_supabase_attachment_cache(
     if !remove_original || attachment.upload_state != "uploaded" {
         return Ok(());
     }
+    if let Some(path) = inline_images::supabase_cached_image_path(state, profile_id, owner_scope, &attachment.attachment_id) {
+        delete_local_file(&path, &endpoint_dir)?;
+    }
     if let Some(path) = attachment
         .local_path
         .as_deref()
@@ -11344,6 +11441,9 @@ fn mobile_cache_inventory(
             .map(PathBuf::from)
             .filter(|path| path.starts_with(owner_root.join("attachments")))
         {
+            collect_mobile_cache_files(&root, &path, &mut files)?;
+        }
+        if let Some(path) = inline_images::supabase_cached_image_path(state, &profile.id, &session.user_id, &attachment.attachment_id) {
             collect_mobile_cache_files(&root, &path, &mut files)?;
         }
         if attachment
@@ -15919,28 +16019,15 @@ async fn delete_messages_impl(
 
     let settings = current_settings(state)?;
     if let Some((profile, session)) = active_supabase_context(state, &settings)? {
-        let attachments = targets
-            .iter()
-            .filter_map(|filename| {
-                let message_id = db::get_message_sync_identity(
-                    &state.db_path,
-                    &profile.id,
-                    &session.user_id,
-                    filename,
-                )
-                .ok()
-                .flatten()
-                .map(|(message_id, _)| message_id)?;
-                db::get_attachment_for_message(
-                    &state.db_path,
-                    &profile.id,
-                    &session.user_id,
-                    &message_id,
-                )
-                .ok()
-                .flatten()
-            })
-            .collect::<Vec<_>>();
+        let _guard = state.sync_guard.lock().await;
+        let mut attachments = Vec::new();
+        for filename in &targets {
+            if let Some((message_id, _)) = db::get_message_sync_identity(&state.db_path, &profile.id, &session.user_id, filename)
+                .map_err(|error| error.to_string())? {
+                attachments.extend(db::list_attachments_for_message(&state.db_path, &profile.id, &session.user_id, &message_id)
+                    .map_err(|error| error.to_string())?);
+            }
+        }
         if !delete_remote {
             for attachment in &attachments {
                 delete_supabase_attachment_cache(
@@ -15992,6 +16079,9 @@ async fn delete_messages_impl(
             notify_supabase_outbox_pending(state);
         }
         for attachment in &attachments {
+            if let Some(path) = inline_images::supabase_cached_image_path(state, &profile.id, &session.user_id, &attachment.attachment_id) {
+                delete_local_file(&path, &endpoint_files_dir(state, &profile.id))?;
+            }
             delete_supabase_attachment_cache(
                 state,
                 &profile.id,
@@ -16006,9 +16096,17 @@ async fn delete_messages_impl(
         });
     }
     let endpoint = resolve_active_endpoint(&settings)?;
-    if delete_remote {
-        // resolved above
+    let _sync_guard = state.sync_guard.lock().await;
+    let mut inline_deleted = 0;
+    let mut ordinary_targets = Vec::new();
+    for filename in targets {
+        if inline_images::delete_webdav_message(state, &endpoint, &filename, delete_remote)? {
+            inline_deleted += 1;
+        } else {
+            ordinary_targets.push(filename);
+        }
     }
+    let targets = ordinary_targets;
 
     let mut failed: Vec<String> = Vec::new();
     let mut succeeded: Vec<String> = targets.clone();
@@ -16059,7 +16157,7 @@ async fn delete_messages_impl(
         // 删除远程和本地：删除本地文件并删除消息记录
         let deletable = succeeded;
         if deletable.is_empty() {
-            return Ok(DeleteSummary { deleted: 0, failed });
+            return Ok(DeleteSummary { deleted: inline_deleted, failed });
         }
 
         let mut messages = Vec::new();
@@ -16086,7 +16184,7 @@ async fn delete_messages_impl(
 
         let deleted = db::delete_messages(&state.db_path, &endpoint.id, &deletable)
             .map_err(|err| err.to_string())?;
-        Ok(DeleteSummary { deleted, failed })
+        Ok(DeleteSummary { deleted: deleted + inline_deleted, failed })
     } else {
         // 仅本地删除：只删除本地文件，保留消息记录（清空 local_path 和 file_hash）
         let mut messages = Vec::new();
@@ -16113,7 +16211,7 @@ async fn delete_messages_impl(
         }
 
         Ok(DeleteSummary {
-            deleted: targets.len(),
+            deleted: targets.len() + inline_deleted,
             failed: Vec::new(),
         })
     }
@@ -16252,7 +16350,10 @@ fn get_sync_status(state: State<'_, AppState>) -> Result<SyncStatus, String> {
     ) {
         refresh_supabase_status(&state, None)
     } else {
-        WebDavSyncRuntimeAdapter::new(&state).status()
+        let mut status = WebDavSyncRuntimeAdapter::new(&state).status()?;
+        let endpoint = resolve_active_endpoint(&settings)?;
+        status.pending_count = inline_images::pending_webdav_count(&state, &endpoint.id)?;
+        Ok(status)
     }
 }
 
@@ -16945,6 +17046,10 @@ async fn backup_webdav_to_path(
                 }
                 let _ = std::fs::remove_file(&temp_file_path);
             }
+            Err(err) if entry.remote_path.starts_with("files/.attachments/") => {
+                let _ = fs::remove_dir_all(&temp_dir);
+                return Err(format!("备份图片下载失败 {}: {err}", entry.remote_path));
+            }
             Err(err) => {
                 log::warn!(
                     "Skipping file '{}' due to download error: {}",
@@ -17181,6 +17286,24 @@ fn validate_restore_archive_history_entries<R: std::io::Read + std::io::Seek>(
     }
 }
 
+fn validate_restore_inline_images<R: std::io::Read + std::io::Seek>(archive: &mut zip::ZipArchive<R>) -> Result<(), String> {
+    for entry in history::read_backup_history(archive)? {
+        for image in entry.attachments {
+            let path = inline_images::image_path(&entry.filename, &image)?;
+            let file = archive.by_name(&path).map_err(|_| format!("备份缺少图片：{path}"))?;
+            if file.size() != image.size || image.size > 32 * 1024 * 1024 {
+                return Err(format!("备份图片大小不符：{path}"));
+            }
+            let mut digest = Sha256::new();
+            std::io::copy(&mut std::io::Read::take(file, image.size + 1), &mut digest).map_err(|error| error.to_string())?;
+            if format!("{:x}", digest.finalize()) != image.digest {
+                return Err(format!("备份图片校验失败：{path}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn restore_archive_target_path(filename: &str) -> Option<&str> {
     let trimmed = filename.trim();
     if trimmed.is_empty() {
@@ -17224,6 +17347,15 @@ async fn restore_webdav(
 
     emit_backup_restore_progress(&window, "webdav-restore-progress", "", 0, 0, "scanning");
 
+    // 收集所有文件数据
+    let file = std::fs::File::open(&path).map_err(|e| format!("读取备份文件失败: {}", e))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("解析备份文件失败: {}", e))?;
+    let len = archive.len();
+    validate_restore_archive_history_entries(&mut archive)?;
+
+    validate_restore_inline_images(&mut archive)?;
+    let _sync_guard = state.sync_guard.lock().await;
+
     // 清理远程 files 目录 (递归删除所有一级子项)
     let existing_files = webdav::list_entries(&state.http, &endpoint, Some("files"), true).await?;
     for entry in existing_files {
@@ -17245,12 +17377,6 @@ async fn restore_webdav(
     }
     let _ = webdav::delete_file(&state.http, &endpoint, "history", true).await;
     let _ = webdav::delete_file(&state.http, &endpoint, "history.json", true).await;
-
-    // 收集所有文件数据
-    let file = std::fs::File::open(&path).map_err(|e| format!("读取备份文件失败: {}", e))?;
-    let mut archive = ZipArchive::new(file).map_err(|e| format!("解析备份文件失败: {}", e))?;
-    let len = archive.len();
-    validate_restore_archive_history_entries(&mut archive)?;
 
     // 确保目录存在 (只做一次)
     webdav::ensure_directory(&state.http, &endpoint, "files").await?;
@@ -21475,6 +21601,7 @@ async fn sync_once(state: &AppState, manual: bool) -> Result<usize, String> {
     let endpoint = resolve_active_endpoint(&settings)?;
     let endpoint_id = endpoint.id.clone();
 
+    inline_images::flush_webdav_images(state, &endpoint).await?;
     let loaded_history = crate::history::load_history_for_sync(
         &state.http,
         &endpoint,
@@ -21503,7 +21630,7 @@ async fn sync_once(state: &AppState, manual: bool) -> Result<usize, String> {
     if history_layout != HistoryLayout::Manifest {
         let entries = webdav::list_entries(&state.http, &endpoint, Some("files"), true).await?;
         for entry in entries {
-            if entry.is_collection {
+            if entry.is_collection || entry.remote_path.starts_with("files/.attachments/") {
                 continue;
             }
             files_map.insert(entry.filename.clone(), entry);
@@ -21527,6 +21654,11 @@ async fn sync_once(state: &AppState, manual: bool) -> Result<usize, String> {
     for filename in all_filenames {
         let file_entry = files_map.get(&filename);
         let history_entry = history_map.get(&filename);
+        if let Some(entry) = history_entry {
+            if let Err(error) = inline_images::record_webdav_images(state, &endpoint_id, entry) {
+                log::warn!("读取 WebDAV 内嵌图片清单失败：{error}");
+            }
+        }
 
         let parsed = parse_message_filename(&filename);
         let (
@@ -21773,6 +21905,7 @@ async fn sync_once(state: &AppState, manual: bool) -> Result<usize, String> {
 
 fn message_to_history(message: &DbMessage) -> HistoryEntry {
     HistoryEntry {
+        attachments: Vec::new(),
         filename: message.filename.clone(),
         sender: message.sender.clone(),
         timestamp_ms: message.timestamp_ms,
@@ -23049,6 +23182,9 @@ pub fn run() {
                 let state = app.state::<AppState>();
                 bot_runtime::initialize(&state.db_path)?;
                 bot_runtime::recover(&state.db_path)?;
+                if let Err(error) = inline_images::collect_unused_draft_images(&state) {
+                    log::warn!("清理草稿图片失败：{error}");
+                }
                 let downloads = app.path().download_dir().unwrap_or_default();
                 plugin_host::initialize(&plugin_host::root(&state), &downloads)?;
                 #[cfg(desktop)]
@@ -24033,7 +24169,7 @@ mod tests {
             let mut config = plugin_host::get(&plugin_root,"image-downloader").unwrap().config;
             config["default_route"] = serde_json::json!(profile.id);
             plugin_host::configure(&plugin_root,"image-downloader",true,config.clone()).unwrap();
-            let sent = bot_runtime::send_with_options(&phone,text,None,vec![plugin_protocol::MessageReference{filename:"one.png".into(),..Default::default()}],Some(target),Some("mixed-call".into()),None,Some("default".into()),Some(mention.into()),Some(0)).await.unwrap();
+            let sent = bot_runtime::send_with_options(&phone,text,None,vec![plugin_protocol::MessageReference{filename:"one.png".into(),..Default::default()}],Some(target),Some("mixed-call".into()),None,Some("default".into()),Some(mention.into()),Some(0),None).await.unwrap();
             bot_runtime::synchronize(&phone,&phone_ctx).await.unwrap();
             let task_id:String=conn.query_row("SELECT id FROM bot_records WHERE kind='tasks' AND json_extract(payload,'$.message_filename')=?1",[sent.filename],|row|row.get(0)).unwrap();
             let (execution, ()) = tokio::join!(bot_runtime::tick(&pc), async {
@@ -24117,6 +24253,166 @@ mod tests {
             state,
             task,
         }
+    }
+
+    #[tokio::test]
+    async fn inline_webdav_message_survives_failed_upload_and_pulls_on_another_device() {
+        let server = spawn_test_dav().await;
+        let root = std::env::temp_dir().join(format!("inline-webdav-{}", uuid::Uuid::new_v4()));
+        let settings = test_settings_with_url(server.base_url.clone());
+        let state = test_app_state(&root.join("sender"), settings.clone());
+        let receiver = test_app_state(&root.join("receiver"), settings);
+        db::init_db(&state.db_path, Some("endpoint-1")).unwrap();
+        db::init_db(&receiver.db_path, Some("endpoint-1")).unwrap();
+        bot_runtime::initialize(&state.db_path).unwrap();
+        let (text, input, first, second) = inline_images::create_test_draft(&state);
+        let request = Some("offline-two-images".to_string());
+        let result = inline_images::send(&state, text.clone(), request.clone(), None, serde_json::from_value(input.clone()).unwrap()).await.unwrap();
+        let repeated = inline_images::send(&state, text, request, None, serde_json::from_value(input).unwrap()).await.unwrap();
+        assert_eq!(result.filename, repeated.filename);
+        assert_eq!(inline_images::pending_webdav_count(&state, "endpoint-1").unwrap(), 1);
+        let (entry, _) = inline_images::webdav_entry(&state, "endpoint-1", &result.filename).unwrap().unwrap();
+        assert_eq!(entry.attachments.len(), 2);
+        let source_path = message_remote_path(&entry.filename, entry.timestamp_ms);
+        server.state.failed_puts.lock().unwrap().insert(source_path.clone());
+        assert!(sync_once(&state, true).await.is_err());
+        assert_eq!(inline_images::pending_webdav_count(&state, "endpoint-1").unwrap(), 1);
+        server.state.failed_puts.lock().unwrap().remove(&source_path);
+        sync_once(&state, true).await.unwrap();
+        sync_once(&receiver, true).await.unwrap();
+        assert_eq!(inline_images::pending_webdav_count(&state, "endpoint-1").unwrap(), 0);
+        let received = db::get_message(&receiver.db_path, "endpoint-1", &result.filename).unwrap().unwrap();
+        let ids = inline_images::references(received.content.as_deref().unwrap());
+        assert_eq!(ids.len(), 2);
+        let context = resolve_send_target_context(&receiver, &current_settings(&receiver).unwrap()).unwrap();
+        for ((_, id, _), expected) in ids.iter().zip([first, second]) {
+            assert_eq!(inline_images::message_image(&receiver, &context, &result.filename, *id).await.unwrap(), expected);
+        }
+        assert!(inline_images::message_image(&receiver, &context, &result.filename, uuid::Uuid::new_v4()).await.is_err());
+        assert_eq!(delete_messages_impl(&state, vec![result.filename.clone()], true).await.unwrap().deleted, 1);
+        sync_once(&state, true).await.unwrap();
+        sync_once(&receiver, true).await.unwrap();
+        assert!(db::get_message(&receiver.db_path, "endpoint-1", &result.filename).unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inline_supabase_message_preserves_attachment_identity_in_history() {
+        let server = spawn_test_supabase().await;
+        let root = std::env::temp_dir().join(format!("inline-supabase-{}", uuid::Uuid::new_v4()));
+        let settings = test_supabase_settings_with_url(server.base_url.clone());
+        let state = test_app_state(&root.join("sender"), settings.clone());
+        let receiver = test_app_state(&root.join("receiver"), settings);
+        for device in [&state, &receiver] {
+            db::init_db(&device.db_path, None).unwrap();
+            install_test_supabase_session(device);
+        }
+        let (text, input, first, second) = inline_images::create_test_draft(&state);
+        let result = inline_images::send(&state, text, Some("two-supabase-images".into()), None, serde_json::from_value(input).unwrap()).await.unwrap();
+        assert_eq!(db::count_pending_outbox(&state.db_path, "supabase-1", "user-a").unwrap(), 3);
+        sync_once(&state, true).await.unwrap();
+        // The RPC fixture stores snapshots but leaves the change log to each test.
+        let snapshots = server.state.snapshots.lock().unwrap().clone();
+        let mut entities = snapshots.keys().filter_map(|key| {
+            let (table, id) = key.split_once('/')?;
+            if table == "messages" { Some(("message", id)) }
+            else if table == "attachments" { Some(("attachment", id)) }
+            else { None }
+        }).collect::<Vec<_>>();
+        assert_eq!(entities.len(), 3);
+        entities.sort_unstable_by_key(|(kind, id)| (*kind == "message", *id));
+        *server.state.remote_changes.lock().unwrap() = entities.into_iter().enumerate().map(|(index, (kind, id))|
+            serde_json::json!({"change_seq":index+1,"entity_type":kind,"entity_id":id,"change_type":"upsert","revision":1})
+        ).collect();
+        sync_once(&receiver, true).await.unwrap();
+        assert_eq!(db::count_pending_outbox(&state.db_path, "supabase-1", "user-a").unwrap(), 0);
+        let received = db::get_message_for_scope(&receiver.db_path, "supabase-1", "user-a", &result.filename).unwrap().unwrap();
+        assert!(received.remote_path.is_none());
+        let ids = inline_images::references(received.content.as_deref().unwrap());
+        assert_eq!(ids.len(), 2);
+        let context = resolve_send_target_context(&receiver, &current_settings(&receiver).unwrap()).unwrap();
+        for ((_, id, _), expected) in ids.iter().zip([first, second]) {
+            assert_eq!(inline_images::message_image(&receiver, &context, &result.filename, *id).await.unwrap(), expected);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inline_space_transfer_retries_missing_images_and_reads_from_the_target() {
+        let source = spawn_test_dav().await;
+        let target = spawn_test_supabase().await;
+        let root = std::env::temp_dir().join(format!("inline-transfer-{}", uuid::Uuid::new_v4()));
+        let mut settings = test_supabase_settings_with_url(target.base_url.clone());
+        settings.webdav_endpoints = test_settings_with_url(source.base_url.clone()).webdav_endpoints;
+        settings.active_storage_profile_id = None;
+        settings.active_webdav_id = Some("endpoint-1".into());
+        let state = test_app_state(&root.join("sender"), settings);
+        db::init_db(&state.db_path, None).unwrap();
+        install_test_supabase_session(&state);
+        let (body, input, first, second) = inline_images::create_test_draft(&state);
+        let result = inline_images::send(&state, body, Some("transfer-inline".into()), None, serde_json::from_value(input).unwrap()).await.unwrap();
+        sync_once(&state, true).await.unwrap();
+        let (entry, _) = inline_images::webdav_entry(&state, "endpoint-1", &result.filename).unwrap().unwrap();
+        let missing_path = inline_images::image_path(&result.filename, &entry.attachments[1]).unwrap();
+        source.state.files.lock().unwrap().remove(&missing_path).unwrap();
+        let request = || StorageTransferRequest { source_profile_id: "endpoint-1".into(), target_profile_id: "supabase-1".into() };
+        let dir = root.join("transfer");
+        let mut settings = current_settings(&state).unwrap();
+        settings.active_storage_profile_id = Some("supabase-1".into());
+        let transfer = test_app_state(&dir, settings);
+        db::init_db(&transfer.db_path, None).unwrap();
+        install_test_supabase_session(&transfer);
+        let result = run_storage_transfer(&transfer, request()).await.unwrap();
+        assert_ne!(result.status, "completed");
+        assert!(!target.state.snapshots.lock().unwrap().keys().any(|key| key.starts_with("messages/") || key.starts_with("attachments/")));
+        source.state.files.lock().unwrap().insert(missing_path, second.clone());
+        let result = run_storage_transfer(&transfer, request()).await.unwrap();
+        assert_eq!(result.status, "completed");
+        source.task.abort();
+        let snapshots = target.state.snapshots.lock().unwrap().clone();
+        let contents = snapshots.values().find_map(|row| row["content"].as_str()).unwrap();
+        let ids = inline_images::references(contents);
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0].1, entry.attachments[0].id);
+        let message = snapshots.values().find(|row| row["content"].is_string()).unwrap();
+        let filename = message["legacy_filename"].as_str().unwrap();
+        let context = resolve_send_target_context(&transfer, &current_settings(&transfer).unwrap()).unwrap();
+        for ((_, id, _), bytes) in ids.into_iter().zip([first, second]) {
+            let path = inline_images::supabase_cached_image_path(&transfer, "supabase-1", "user-a", &id.to_string()).unwrap();
+            fs::remove_file(path).unwrap();
+            assert_eq!(inline_images::message_image(&transfer, &context, filename, id).await.unwrap(), bytes);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inline_webdav_backup_rejects_missing_or_corrupted_images() {
+        use std::io::Cursor;
+        let server = spawn_test_dav().await;
+        let root = std::env::temp_dir().join(format!("inline-backup-{}", uuid::Uuid::new_v4()));
+        let settings = test_settings_with_url(server.base_url.clone());
+        let state = test_app_state(&root, settings);
+        db::init_db(&state.db_path, Some("endpoint-1")).unwrap();
+        let (body, input, first, second) = inline_images::create_test_draft(&state);
+        let result = inline_images::send(&state, body, Some("backup-inline".into()), None, serde_json::from_value(input).unwrap()).await.unwrap();
+        let (entry, _) = inline_images::webdav_entry(&state, "endpoint-1", &result.filename).unwrap().unwrap();
+        let archive = |second: Option<&[u8]>| {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file(history::LEGACY_HISTORY_PATH, options).unwrap();
+            serde_json::to_writer(&mut zip, std::slice::from_ref(&entry)).unwrap();
+            for (image, bytes) in entry.attachments.iter().zip([Some(first.as_slice()), second]) {
+                if let Some(bytes) = bytes {
+                    zip.start_file(inline_images::image_path(&entry.filename, image).unwrap(), options).unwrap();
+                    zip.write_all(bytes).unwrap();
+                }
+            }
+            zip::ZipArchive::new(zip.finish().unwrap()).unwrap()
+        };
+        assert!(validate_restore_inline_images(&mut archive(None)).unwrap_err().contains("缺少图片"));
+        assert!(validate_restore_inline_images(&mut archive(Some(&vec![0; second.len()]))).unwrap_err().contains("校验失败"));
+        validate_restore_inline_images(&mut archive(Some(&second))).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     async fn test_auth_refresh(
@@ -27988,6 +28284,7 @@ mod tests {
     #[test]
     fn test_history_entry_serde() {
         let entry = HistoryEntry {
+            attachments: Vec::new(),
             filename: "test.txt".to_string(),
             sender: "me".to_string(),
             timestamp_ms: 1234567890,
@@ -29011,6 +29308,7 @@ mod tests {
     fn apply_marked_tag_ids_to_entries_updates_only_selected_marked_messages() {
         let mut entries = vec![
             HistoryEntry {
+                attachments: Vec::new(),
                 filename: "selected.txt".to_string(),
                 sender: "tester".to_string(),
                 timestamp_ms: 1,
@@ -29032,6 +29330,7 @@ mod tests {
                 source_message_id: None,
             },
             HistoryEntry {
+                attachments: Vec::new(),
                 filename: "unselected.txt".to_string(),
                 sender: "tester".to_string(),
                 timestamp_ms: 2,
@@ -29053,6 +29352,7 @@ mod tests {
                 source_message_id: None,
             },
             HistoryEntry {
+                attachments: Vec::new(),
                 filename: "not-marked.txt".to_string(),
                 sender: "tester".to_string(),
                 timestamp_ms: 3,
@@ -29093,6 +29393,7 @@ mod tests {
     #[test]
     fn apply_marked_tag_ids_to_entries_is_noop_without_selection() {
         let mut entries = vec![HistoryEntry {
+            attachments: Vec::new(),
             filename: "selected.txt".to_string(),
             sender: "tester".to_string(),
             timestamp_ms: 1,
@@ -31987,6 +32288,7 @@ mod tests {
             &state.http,
             &target,
             vec![HistoryEntry {
+                attachments: Vec::new(),
                 filename: target_filename,
                 sender: message.sender.clone(),
                 timestamp_ms: message.timestamp_ms,
@@ -32648,6 +32950,7 @@ mod tests {
             .await
             .expect("seed source WebDAV object");
             source_entries.push(HistoryEntry {
+                attachments: Vec::new(),
                 filename: filename.clone(),
                 sender: "acceptance".into(),
                 timestamp_ms: *timestamp_ms,

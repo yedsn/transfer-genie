@@ -833,6 +833,7 @@ async fn import_into_webdav(
                 webdav_client,
                 &config.webdav,
                 HistoryEntry {
+                    attachments: Vec::new(),
                     filename: filename.clone(),
                     sender: sender.to_string(),
                     timestamp_ms,
@@ -905,6 +906,7 @@ async fn import_into_webdav(
                 webdav_client,
                 &config.webdav,
                 HistoryEntry {
+                    attachments: Vec::new(),
                     filename: filename.clone(),
                     sender: sender.to_string(),
                     timestamp_ms,
@@ -1043,6 +1045,7 @@ async fn collect_remote_messages(
             }
             if let Some(parsed) = parse_message_filename(&entry.filename) {
                 let history_entry = HistoryEntry {
+                    attachments: Vec::new(),
                     filename: entry.filename.clone(),
                     sender: parsed.sender,
                     timestamp_ms: parsed.timestamp_ms,
@@ -1819,6 +1822,7 @@ mod tests {
             },
         );
         let imported = HistoryEntry {
+            attachments: Vec::new(),
             filename: "a".to_string(),
             sender: "tester".to_string(),
             timestamp_ms: 50,
