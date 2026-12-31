@@ -29,6 +29,9 @@ mod types;
 mod webdav;
 mod webdav_sync_runtime;
 mod workspace;
+mod inline_images;
+#[cfg(desktop)]
+mod desktop_workspace;
 
 use crate::db::{
     DbBulkDownloadResource, DbDownloadHistory, DbMessage, DbPartialDownload,
@@ -22949,6 +22952,8 @@ pub fn run() {
 
     let app = builder
         .setup(|app| {
+            #[cfg(desktop)]
+            app.manage(desktop_workspace::DesktopEditors::default());
             let settings_path = settings_path(&app.handle())?;
             let db_path = db_path(&app.handle())?;
             let files_base_dir = files_base_dir(&app.handle())?;
@@ -23511,6 +23516,33 @@ pub fn run() {
             clear_mobile_cache,
             get_mobile_composer_draft,
             save_mobile_composer_draft,
+            inline_images::import_inline_image,
+            inline_images::preview_inline_image,
+            inline_images::inline_image_scope,
+            #[cfg(desktop)]
+            desktop_workspace::get_desktop_workspace,
+            #[cfg(desktop)]
+            desktop_workspace::save_desktop_workspace,
+            #[cfg(desktop)]
+            desktop_workspace::open_desktop_editor,
+            #[cfg(desktop)]
+            desktop_workspace::read_desktop_editor,
+            #[cfg(desktop)]
+            desktop_workspace::ready_desktop_editor,
+            #[cfg(desktop)]
+            desktop_workspace::activate_desktop_editor,
+            #[cfg(desktop)]
+            desktop_workspace::close_desktop_editor,
+            #[cfg(desktop)]
+            desktop_workspace::pin_desktop_editor,
+            #[cfg(desktop)]
+            desktop_workspace::desktop_editor_action,
+            #[cfg(desktop)]
+            desktop_workspace::acknowledge_desktop_editor,
+            #[cfg(desktop)]
+            desktop_workspace::move_desktop_editor,
+            #[cfg(desktop)]
+            desktop_workspace::desktop_workspace_pointer,
             start_telegram_bridge,
             stop_telegram_bridge,
             mark_message,

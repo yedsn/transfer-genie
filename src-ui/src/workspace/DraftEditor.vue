@@ -1,9 +1,20 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { composerStore } from "./composer-store";
-import type { DraftTab } from "./composer-store";
+import type { DraftFormat, DraftTab } from "./composer-store";
 
-const props = defineProps<{ draft: DraftTab; paneId: string; isActive?: boolean }>();
+const props = defineProps<{
+  draft: DraftTab;
+  paneId: string;
+  isActive?: boolean;
+  detached?: boolean;
+  updateDraft?: (changes: Partial<Pick<DraftTab, "text" | "format">>) => void;
+}>();
+
+function setDraftText(text: string) {
+  if (props.updateDraft) props.updateDraft({ text });
+  else composerStore.setDraftText(props.draft.id, text);
+}
 
 const isMarkdown = computed(() => props.draft.format === "markdown");
 const textEl = ref<HTMLTextAreaElement | null>(null);
@@ -196,7 +207,7 @@ function syncMarkdownTextFromDraft(text: string) {
 }
 
 function onActivated() {
-  composerStore.setActivePane(props.paneId);
+  if (!props.detached) composerStore.setActivePane(props.paneId);
   registerFocus();
 
 }
@@ -461,7 +472,7 @@ function applyAiPreview(mode?: "replace" | "insert") {
     } else if (typeof cm.setValue === "function") {
       cm.setValue(output);
     }
-    try { composerStore.setDraftText(props.draft.id, cm.getValue()); } catch (e) { /* ignore */ }
+    setDraftText(cm.getValue());
   } else {
     const current = props.draft.text || "";
     let next = output;
@@ -475,7 +486,7 @@ function applyAiPreview(mode?: "replace" | "insert") {
       next = current.slice(0, preview.selectionStart) + output + current.slice(preview.selectionEnd);
       cursor = preview.selectionStart + output.length;
     }
-    composerStore.setDraftText(props.draft.id, next);
+    setDraftText(next);
     setTimeout(() => {
       if (textEl.value) textEl.value.setSelectionRange(cursor, cursor);
     }, 0);
@@ -625,7 +636,7 @@ function replaceEditorSelection(text: string) {
   if (isMarkdown.value && editor?.cm) {
     const cm = editor.cm;
     cm.replaceSelection(text);
-    try { composerStore.setDraftText(props.draft.id, cm.getValue()); } catch (e) { /* ignore */ }
+    setDraftText(cm.getValue());
     return;
   }
   const textarea = textEl.value;
@@ -633,7 +644,7 @@ function replaceEditorSelection(text: string) {
   const start = textarea?.selectionStart || 0;
   const end = textarea?.selectionEnd || start;
   const next = current.slice(0, start) + text + current.slice(end);
-  composerStore.setDraftText(props.draft.id, next);
+  setDraftText(next);
   setTimeout(() => textarea?.setSelectionRange(start + text.length, start + text.length), 0);
 }
 
@@ -708,7 +719,7 @@ function onPreviewInput(event: Event) {
 
 function onTextInput(event: Event) {
   const v = (event.target as HTMLTextAreaElement).value;
-  composerStore.setDraftText(props.draft.id, v);
+  setDraftText(v);
 }
 
 function shouldSendForEnter(event: KeyboardEvent) {
@@ -757,6 +768,7 @@ function preserveFocusForAltDictation(event: KeyboardEvent) {
 
 function handleEscapeKeydown(event: KeyboardEvent) {
   if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return false;
+  if (props.detached) return false;
   if (document.querySelector(".dialog-overlay, .cw-modal-backdrop")) return false;
   event.preventDefault();
   event.stopPropagation();
@@ -807,7 +819,7 @@ function bindMarkdownInstance(instance: any, draftId: string, editorId: string) 
     if (!markdownChangeHandler) {
       markdownChangeHandler = () => {
         if (componentDisposed || editor !== instance || props.draft.id !== draftId || syncingMarkdownFromDraft) return;
-        composerStore.setDraftText(draftId, cm.getValue());
+        setDraftText(cm.getValue());
         cm.getInputField().dispatchEvent(new CustomEvent('bot-editor-change',{bubbles:true,detail:{cm}}));
       };
       cm.on("change", markdownChangeHandler);
@@ -841,7 +853,7 @@ function initMarkdown() {
   try {
     const instance = (window as any).editormd(editorId, {
       width: "100%",
-      height: isComposerFullscreen() ? "100%" : MARKDOWN_NORMAL_HEIGHT,
+      height: props.detached || isComposerFullscreen() ? "100%" : MARKDOWN_NORMAL_HEIGHT,
       path: "lib/editor.md/lib/",
       pluginPath: "lib/editor.md/plugins/",
       markdown: props.draft.text || "",
@@ -870,7 +882,7 @@ function refreshMarkdownLayout(fullscreen = isComposerFullscreen()) {
   if (!isMarkdown.value || !editor) return;
   try {
     if (typeof editor.resize === "function") {
-      editor.resize("100%", fullscreen ? "100%" : MARKDOWN_NORMAL_HEIGHT);
+      editor.resize("100%", fullscreen || props.detached ? "100%" : MARKDOWN_NORMAL_HEIGHT);
     }
     if (editor.cm && typeof editor.cm.refresh === "function") {
       editor.cm.refresh();
@@ -962,8 +974,9 @@ onBeforeUnmount(() => {
   if (bridge && props.isActive) { bridge._focusActive = null; bridge._clearActive = null; bridge._setActiveText = null; bridge._captureActiveScroll = null; bridge.insertTextAtCursor = null; }
 });
 
-function setFormat(format: string) {
-  composerStore.setDraftFormat(props.draft.id, format as any);
+function setFormat(format: DraftFormat) {
+  if (props.updateDraft) props.updateDraft({ format });
+  else composerStore.setDraftFormat(props.draft.id, format);
 }
 </script>
 
@@ -1178,7 +1191,7 @@ function setFormat(format: string) {
           <span>Markdown</span>
         </label>
       </div>
-      <span class="cw-hint">拖入消息卡可新建草稿</span>
+      <span v-if="!detached" class="cw-hint">拖入消息卡可新建草稿</span>
     </div>
   </div>
 </template>

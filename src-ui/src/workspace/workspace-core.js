@@ -347,6 +347,61 @@
     return next;
   }
 
+  function detachTab(state, tabId, windowState) {
+    var found = findTab(state, tabId);
+    if (!found) return state;
+    var next = closeTab(state, tabId);
+    var tabs = found.pane.tabs;
+    next.detachedTabs = (next.detachedTabs || []).concat({
+      tab: clone(found.tab),
+      sourcePaneId: found.pane.id,
+      sourceIndex: found.tabIndex,
+      previousTabId: tabs[found.tabIndex - 1]?.id || null,
+      nextTabId: tabs[found.tabIndex + 1]?.id || null,
+      window: clone(windowState),
+    });
+    return next;
+  }
+
+  function attachTab(state, tabId, destination) {
+    var next = clone(state);
+    var index = (next.detachedTabs || []).findIndex(function (entry) { return entry.tab.id === tabId; });
+    if (index < 0 || findTab(next, tabId)) return state;
+    var entry = next.detachedTabs[index];
+    var original = findPane(next, entry.sourcePaneId);
+    var target = destination ? findPane(next, destination.paneId) : original || findPane(next, next.activePaneId);
+    if (!target) return state;
+
+    var insertAt = target.tabs.length;
+    if (destination?.anchorId) {
+      var anchorIndex = target.tabs.findIndex(function (tab) { return tab.id === destination.anchorId; });
+      if (anchorIndex < 0) return state;
+      insertAt = anchorIndex + (destination.after ? 1 : 0);
+    } else if (!destination && original) {
+      var following = target.tabs.findIndex(function (tab) { return tab.id === entry.nextTabId; });
+      var preceding = target.tabs.findIndex(function (tab) { return tab.id === entry.previousTabId; });
+      insertAt = following >= 0 ? following : preceding >= 0 ? preceding + 1 : entry.sourceIndex;
+    }
+
+    var zone = destination?.zone || DROP_CENTER;
+    if (zone === DROP_CENTER) {
+      target.tabs.splice(insertAt, 0, entry.tab);
+      setActiveTab(target, tabId);
+      next.activePaneId = target.id;
+    } else if ([DROP_LEFT, DROP_RIGHT, DROP_TOP, DROP_BOTTOM].includes(zone)) {
+      var pane = createPane({ tabs: [] });
+      pane.tabs.push(entry.tab);
+      setActiveTab(pane, tabId);
+      next.panes.push(pane);
+      splitPaneInLayout(next, target.id, pane.id, zone);
+      next.activePaneId = pane.id;
+    } else {
+      return state;
+    }
+    next.detachedTabs.splice(index, 1);
+    return next;
+  }
+
   function setActiveTabById(state, paneId, tabId) {
     var next = clone(state);
     var pane = findPane(next, paneId);
@@ -612,6 +667,8 @@
     collapseToSingle: collapseToSingle,
     addTabToPane: addTabToPane,
     closeTab: closeTab,
+    detachTab: detachTab,
+    attachTab: attachTab,
     setActiveTabById: setActiveTabById,
     setActivePane: setActivePane,
     renameTab: renameTab,

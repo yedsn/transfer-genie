@@ -86,6 +86,12 @@ test('new draft button follows the last tab in single, split and overflowing pan
 test('SortableJS reorders editor tabs and moves them across panes', async ({ page }) => {
   const pageErrors = [];
   page.on('pageerror', (error) => pageErrors.push(String(error)));
+  await page.addInitScript(() => {
+    window.__TAURI__ = { core: { invoke: async command => {
+      if (command === 'list_plugins' || command === 'list_bot_instances') return [];
+      return null;
+    } } };
+  });
 
   await page.goto('/', { waitUntil: 'networkidle' });
   await page.evaluate(() => localStorage.removeItem('transfer-genie:workspace-state'));

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import Sortable, { type MoveEvent, type SortableEvent } from "sortablejs";
-import { composerStore } from "./composer-store";
+import { composerStore, workspaceStatus } from "./composer-store";
+import { canDetach, captureWindowDrag, closeSentEditor, detachDesktopDraft, incomingDrop, installDetachedEditors, type DragPoint } from "./detached-controller";
 import DraftEditor from "./DraftEditor.vue";
 import WorkspaceLayoutNode from "./WorkspaceLayoutNode.vue";
 import "./tab-name-ai.js";
@@ -95,6 +96,25 @@ let sortableDrag: {
   sourceIndex: number;
   target: { kind: "tabs"; paneId: string } | { kind: "pane"; paneId: string; zone: string } | null;
 } | null = null;
+let cancelNativeDrag: (() => void) | undefined;
+
+function hitTestDetached(point: DragPoint) {
+  if (!point.onMain || !document.hasFocus() && document.hidden) return null;
+  const target = document.elementFromPoint(point.clientX, point.clientY);
+  const pane = target?.closest<HTMLElement>(".cw-pane[data-pane-id]");
+  const paneId = pane?.dataset.paneId;
+  if (!pane || !paneId) return null;
+  const tab = target?.closest<HTMLElement>(".cw-tab[data-tab-id]");
+  if (tab?.dataset.tabId) {
+    const rect = tab.getBoundingClientRect();
+    return { paneId, anchorId: tab.dataset.tabId, after: point.clientX >= rect.left + rect.width / 2 };
+  }
+  if (target?.closest(".cw-tab-bar")) return { paneId };
+  const zone = (window as any).transferGenieWorkspaceDrag.detectDropZoneFromRects(
+    { x: point.clientX, y: point.clientY }, pane.getBoundingClientRect(), null,
+  );
+  return { paneId, zone };
+}
 const destructivePrompt = ref<{ title: string; body: string; action: () => void } | null>(null);
 const sentDraftPrompts = ref<{ id: string; text: string; format: string }[]>([]);
 const sentDraftPromptEl = ref<HTMLElement | null>(null);
@@ -153,7 +173,10 @@ function keepSentDraft() {
 function closeSentDraft(exitFullscreen = false) {
   stopSentDraftCountdown();
   const prompt = sentDraftPrompt.value;
-  if (prompt && composerStore.getDraft(prompt.id)) composerStore.removeDraftConfirmed(prompt.id);
+  if (prompt && composerStore.getDraft(prompt.id)) {
+    if (!closeSentEditor(prompt.id)) composerStore.removeDraftConfirmed(prompt.id);
+    else keepSentDraft();
+  }
   else keepSentDraft();
   if (exitFullscreen) (window as any).transferGenieLegacyFullscreen?.exit?.();
 }
@@ -382,6 +405,17 @@ function onSortableStart(event: SortableEvent) {
   const tab = composerStore.getDraft(tabId);
   if (!tab || !paneId || sourceIndex == null) return;
   sortableDrag = { tabId, sourcePaneId: paneId, sourceIndex, target: null };
+  if (canDetach) {
+    cancelNativeDrag?.();
+    cancelNativeDrag = captureWindowDrag(() => {}, point => {
+      cancelNativeDrag = undefined;
+      if (point?.outsideMain) detachDesktopDraft(tabId, point);
+      if (!point || point.outsideMain) {
+        sortableDrag = null;
+        hoverZone.value = {};
+      }
+    });
+  }
   const ctx = (window as any).transferGenieComposerDragCtx;
   const drag = (window as any).transferGenieWorkspaceDrag;
   ctx.payload = drag.createTabDragPayload(tab, paneId);
@@ -405,6 +439,10 @@ function onSortableEnd(event: SortableEvent) {
   sortableDrag = null;
   ctx.payload = null;
   hoverZone.value = {};
+  const original = (event as SortableEvent & { originalEvent?: MouseEvent }).originalEvent;
+  if (original && original.clientX >= 0 && original.clientX < window.innerWidth && original.clientY >= 0 && original.clientY < window.innerHeight) {
+    cancelNativeDrag?.();
+  }
   if (dragSession?.target?.kind === "pane") {
     const { paneId, zone } = dragSession.target;
     if (zone === "center") composerStore.moveDraft(dragSession.tabId, paneId);
@@ -559,6 +597,11 @@ onMounted(() => {
   window.addEventListener("keydown", onCollapsedMenuKeydown, true);
   syncFullscreenState();
   composerStore.restore();
+  void installDetachedEditors(hitTestDetached, draft => {
+    const send = (window as any).transferGenieSendDetachedDraft;
+    if (typeof send !== "function") throw new Error("发送器正在加载，请重试");
+    return send(draft);
+  }).catch(error => { workspaceStatus.error = String(error); });
   nextTick(syncTabSortables);
   const bridge = (window as any).transferGenieComposer || {};
   bridge._editorFocused = false;
@@ -600,6 +643,7 @@ watch(() => state.paneOrder.join("|"), async () => {
   syncTabSortables();
 });
 onUnmounted(() => {
+  cancelNativeDrag?.();
   tabNameAiSession.cancel();
   stopSentDraftCountdown();
   if ((window as any).transferGenieComposer?.promptCloseSentDraft === promptCloseSentDraft) {
@@ -620,7 +664,13 @@ onUnmounted(() => {
 
 <template>
   <div class="composer-ws" ref="mainEl">
-    <div class="composer-ws-toolbar" @dblclick="onToolbarDblClick" title="双击空白处可全屏 / 退出全屏">
+    <div v-if="workspaceStatus.error" role="alert" class="cw-ai-error">
+      {{ workspaceStatus.error }}
+      <button v-if="!workspaceStatus.ready" type="button" @click="composerStore.restore()">重新加载</button>
+      <button v-else type="button" @click="composerStore.flush().catch(() => {})">重试保存</button>
+    </div>
+    <div v-else-if="!workspaceStatus.ready" role="status">正在加载草稿…</div>
+    <div v-if="workspaceStatus.ready" class="composer-ws-toolbar" :inert="workspaceStatus.transferring" @dblclick="onToolbarDblClick" title="双击空白处可全屏 / 退出全屏">
       <div class="cw-toolbar-group">
         <button class="cw-btn cw-btn-icon" type="button" @click="composerStore.addDraft(state.activePaneId || state.panes[0]?.id)" title="新建草稿">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
@@ -726,7 +776,7 @@ onUnmounted(() => {
       </form>
     </div>
 
-    <div class="composer-ws-main">
+    <div v-if="workspaceStatus.ready" class="composer-ws-main" :inert="workspaceStatus.transferring">
       <WorkspaceLayoutNode :node="state.layoutTree">
         <template #pane="{ paneId }">
       <section
@@ -746,7 +796,7 @@ onUnmounted(() => {
             v-for="tab in visibleTabs(paneId)"
             :key="tab.id"
             class="cw-tab"
-            :class="{ 'is-active': tab.id === paneById(paneId)?.activeTabId }"
+            :class="{ 'is-active': tab.id === paneById(paneId)?.activeTabId, 'is-incoming-before': incomingDrop.target?.anchorId === tab.id && !incomingDrop.target?.after, 'is-incoming-after': incomingDrop.target?.anchorId === tab.id && incomingDrop.target?.after }"
             :data-tab-id="tab.id"
             type="button"
             @click="switchDraft(paneId, tab.id)"
@@ -783,8 +833,8 @@ onUnmounted(() => {
        />
         <div v-else class="cw-pane-empty">空分栏</div>
 
-        <div v-if="hoverZone[paneId]" class="cw-drop-overlay">
-          <div class="cw-drop-preview" :class="'is-' + hoverZone[paneId]"></div>
+        <div v-if="hoverZone[paneId] || (incomingDrop.target?.paneId === paneId && !incomingDrop.target?.anchorId)" class="cw-drop-overlay">
+          <div class="cw-drop-preview" :class="'is-' + (hoverZone[paneId] || incomingDrop.target?.zone || 'center')"></div>
         </div>
       </section>
         </template>

@@ -501,6 +501,27 @@ fn ensure_local_first_sync_schema(conn: &Connection) -> rusqlite::Result<()> {
          CREATE INDEX IF NOT EXISTS idx_attachment_sync_message
             ON attachment_sync(endpoint_id, owner_scope, message_id);
 
+         CREATE TABLE IF NOT EXISTS desktop_workspace (
+           id INTEGER PRIMARY KEY CHECK (id = 1),
+           revision INTEGER NOT NULL,
+           snapshot TEXT NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS draft_images (
+           scope TEXT NOT NULL,
+           image_id TEXT NOT NULL,
+           metadata TEXT NOT NULL,
+           PRIMARY KEY(scope,image_id)
+         );
+
+         CREATE TABLE IF NOT EXISTS webdav_inline_messages (
+           endpoint_id TEXT NOT NULL,
+           filename TEXT NOT NULL,
+           entry TEXT NOT NULL,
+           pending INTEGER NOT NULL,
+           PRIMARY KEY(endpoint_id,filename)
+         );
+
          CREATE TABLE IF NOT EXISTS mobile_composer_drafts (
            endpoint_id TEXT NOT NULL,
            owner_scope TEXT NOT NULL,
@@ -1181,6 +1202,10 @@ pub fn get_message(
 
 pub fn upsert_message(path: &Path, message: &DbMessage) -> rusqlite::Result<()> {
     let conn = Connection::open(path)?;
+    upsert_message_in(&conn, message)
+}
+
+pub(crate) fn upsert_message_in(conn: &Connection, message: &DbMessage) -> rusqlite::Result<()> {
     conn.execute(
     "INSERT INTO messages\
       (endpoint_id, filename, sender, timestamp_ms, size, kind, original_name, etag, mtime, content, local_path, remote_path, file_hash, marked, marked_tag_ids, marked_pinned, marked_due_date, format, transcript_source, source_audio_mime_type, transcript_raw_text, source_kind, source_channel_id, source_message_id)\
@@ -1242,7 +1267,7 @@ pub(crate) fn enqueue_outbox(conn: &Connection, operation: &NewOutboxOperation) 
     enqueue_outbox_with_dependency(conn, operation, None)
 }
 
-fn enqueue_outbox_with_dependency(
+pub(crate) fn enqueue_outbox_with_dependency(
     conn: &Connection,
     operation: &NewOutboxOperation,
     depends_on_operation_id: Option<&str>,
@@ -6187,6 +6212,29 @@ pub fn upsert_partial_download(path: &Path, entry: &DbPartialDownload) -> rusqli
     Ok(())
 }
 
+#[cfg(desktop)]
+pub fn get_desktop_workspace(path: &Path) -> rusqlite::Result<Option<(u32, String)>> {
+    let conn = Connection::open(path)?;
+    conn.query_row(
+        "SELECT revision, snapshot FROM desktop_workspace WHERE id=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+}
+
+#[cfg(desktop)]
+pub fn save_desktop_workspace(path: &Path, revision: u32, snapshot: &str) -> rusqlite::Result<bool> {
+    let conn = Connection::open(path)?;
+    Ok(conn.execute(
+        "INSERT INTO desktop_workspace(id, revision, snapshot)
+         SELECT 1, ?1 + 1, ?2 WHERE ?1 = 0 OR EXISTS(SELECT 1 FROM desktop_workspace WHERE id=1)
+         ON CONFLICT(id) DO UPDATE SET revision=excluded.revision, snapshot=excluded.snapshot
+         WHERE desktop_workspace.revision=?1",
+        params![revision, snapshot],
+    )? == 1)
+}
+
 pub fn get_mobile_composer_draft(
     path: &Path,
     endpoint_id: &str,
@@ -6385,6 +6433,23 @@ mod tests {
             .expect("system time should be after unix epoch")
             .as_nanos();
         std::env::temp_dir().join(format!("transfer-genie-{name}-{unique}.sqlite3"))
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn desktop_workspace_migration_is_insert_once_and_versioned() {
+        let path = temp_db_path("desktop-workspace");
+        init_db(&path, None).unwrap();
+        assert_eq!(get_desktop_workspace(&path).unwrap(), None);
+        assert!(!save_desktop_workspace(&path, 2, "late").unwrap());
+        let migrated = r#"{"panes":[{"id":"a","tabs":[]},{"id":"b","tabs":[]}]}"#;
+        assert!(save_desktop_workspace(&path, 0, migrated).unwrap());
+        assert!(!save_desktop_workspace(&path, 0, "repeat").unwrap());
+        assert_eq!(get_desktop_workspace(&path).unwrap(), Some((1, migrated.into())));
+        assert!(save_desktop_workspace(&path, 1, "new").unwrap());
+        assert!(!save_desktop_workspace(&path, 1, "stale").unwrap());
+        assert_eq!(get_desktop_workspace(&path).unwrap(), Some((2, "new".into())));
+        let _ = std::fs::remove_file(path);
     }
 
     fn sample_message(

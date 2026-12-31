@@ -30,6 +30,7 @@ export default defineConfig({
       input: {
         main: path.resolve(__dirname, "src-ui/index.html"),
         systemDictation: path.resolve(__dirname, "src-ui/system-dictation.html"),
+        draftEditor: path.resolve(__dirname, "src-ui/draft-editor.html"),
       },
     },
   },

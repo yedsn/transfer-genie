@@ -1,0 +1,7 @@
+{
+  "identifier": "detached-editor",
+  "description": "独立草稿窗口接收定向通知并选择图片。",
+  "windows": ["draft-*"],
+  "platforms": ["macOS", "windows"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "dialog:allow-open"]
+}

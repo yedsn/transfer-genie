@@ -51,19 +51,117 @@ export interface ComposerState {
   paneOrder: string[];
   layoutTree: ComposerLayoutNode;
   activePaneId: string | null;
+  detachedTabs?: DetachedDraft[];
+}
+
+export interface DetachedDraft {
+  tab: DraftTab;
+  window: { pinned: boolean; x?: number; y?: number; width?: number; height?: number };
 }
 
 const state = reactive<ComposerState>(ccore.createInitialComposer()) as ComposerState;
+const tauriInvoke = (window as any).__TAURI__?.core?.invoke;
+export const nativeWorkspace = Boolean((window as any).__TAURI_INTERNALS__?.metadata?.currentWindow && tauriInvoke);
+export const workspaceStatus = reactive({ ready: !nativeWorkspace, error: "", transferring: false });
+let revision = 0;
+let saveTimer: ReturnType<typeof setTimeout> | undefined;
+let writeQueue: Promise<unknown> = Promise.resolve();
+let restorePromise: Promise<boolean> | undefined;
 
-function commit(next: ComposerState) {
+function saveSnapshot(next: ComposerState) {
+  if (!nativeWorkspace) return Promise.resolve(persistence.saveImmediate(next));
+  const snapshot = core.serialize(next);
+  const saved = writeQueue.then(async () => {
+    revision = await tauriInvoke("save_desktop_workspace", { revision, snapshot });
+    workspaceStatus.error = "";
+  });
+  writeQueue = saved.catch(error => { workspaceStatus.error = String(error); });
+  return saved;
+}
+
+function applyState(next: ComposerState) {
   next.panes.forEach(core.normalizePaneVisibility);
   state.panes = next.panes;
   state.layout = next.layout;
   state.paneOrder = next.paneOrder;
   state.layoutTree = next.layoutTree;
   state.activePaneId = next.activePaneId;
-  persistence.save(state);
+  state.detachedTabs = next.detachedTabs || [];
   (window as any).transferGeniePlugins?.setComposerDraft?.(ccore.getActiveDraft(state)?.id || '');
+}
+
+function commit(next: ComposerState) {
+  if (workspaceStatus.transferring || !workspaceStatus.ready) return;
+  applyState(next);
+  if (!nativeWorkspace) {
+    persistence.save(state);
+    return;
+  }
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => { void saveSnapshot(state).catch(() => undefined); }, 180);
+}
+
+export async function commitWorkspaceTransfer(transition: (current: ComposerState) => ComposerState) {
+  if (!workspaceStatus.ready || workspaceStatus.transferring) return false;
+  const next = transition(state);
+  if (next === state) return false;
+  workspaceStatus.transferring = true;
+  clearTimeout(saveTimer);
+  try {
+    await saveSnapshot(next);
+    applyState(next);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    workspaceStatus.transferring = false;
+  }
+}
+
+export function detachDraftState(current: ComposerState, tabId: string, windowState: DetachedDraft["window"]) {
+  return ccore.detachDraft(current, tabId, windowState, { format: getDefaultDraftFormat() }) as ComposerState;
+}
+
+export function attachDraftState(current: ComposerState, tabId: string, destination?: { paneId: string; anchorId?: string; after?: boolean; zone?: string }) {
+  return core.attachTab(current, tabId, destination) as ComposerState;
+}
+
+function prepareRestoredState(restored: ComposerState) {
+  const first = restored.panes[0];
+  if (!first) return { ...ccore.createInitialComposer(), detachedTabs: restored.detachedTabs } as ComposerState;
+  if (first.tabs.length === 0) {
+    const draft = ccore.createDraft({ format: getDefaultDraftFormat() });
+    first.tabs.push(draft);
+    first.activeTabId = draft.id;
+  }
+  return restored;
+}
+
+async function restoreWorkspace() {
+  try {
+    if (nativeWorkspace) {
+      const saved = await tauriInvoke("get_desktop_workspace");
+      if (saved) {
+        const next = core.deserialize(saved.snapshot);
+        if (!next) throw new Error("工作区快照无法读取");
+        revision = saved.revision;
+        applyState(prepareRestoredState(next));
+        workspaceStatus.ready = true;
+        return true;
+      }
+    }
+    const { state: restored, hadSavedState } = await restore.restoreAsync(() => true);
+    const next = prepareRestoredState(restored);
+    if (nativeWorkspace) await saveSnapshot(next);
+    else persistence.save(next);
+    applyState(next);
+    workspaceStatus.ready = true;
+    workspaceStatus.error = "";
+    return hadSavedState;
+  } catch (error) {
+    workspaceStatus.error = String(error);
+    return false;
+  }
 }
 
 
@@ -108,7 +206,11 @@ export const composerStore = {
   switchDraft(paneId: string, tabId: string) { commit(core.setActiveTabById(state, paneId, tabId)); },
   setActivePane(paneId: string) { commit(core.setActivePane(state, paneId)); },
   getDraft(tabId: string): DraftTab | null {
-    return state.panes.flatMap((p) => p.tabs).find((t) => t.id === tabId) || null;
+    return state.panes.flatMap((p) => p.tabs).find((t) => t.id === tabId)
+      || state.detachedTabs?.find((entry) => entry.tab.id === tabId)?.tab || null;
+  },
+  setDetachedGeometry(tabId: string, geometry: DetachedDraft["window"]) {
+    commit({ ...state, detachedTabs: state.detachedTabs?.map(entry => entry.tab.id === tabId ? { ...entry, window: geometry } : entry) });
   },
   renameDraft(tabId: string, title: string) { commit(core.renameTab(state, tabId, title)); },
   collapseDraft(tabId: string) { commit(core.collapseTab(state, tabId)); },
@@ -121,7 +223,7 @@ export const composerStore = {
   setDraftFormat(tabId: string, format: DraftFormat) { commit(ccore.setDraftFormat(state, tabId, format)); },
   clearWorkspaceConfirmed() {
     ccore.resetSeq();
-    commit(ccore.createInitialComposer({ format: getDefaultDraftFormat() }));
+    commit({ ...ccore.createInitialComposer({ format: getDefaultDraftFormat() }), detachedTabs: state.detachedTabs });
   },
   isDraftNonEmpty(tabId: string) {
     const found = state.panes.flatMap((p) => p.tabs).find((t) => t.id === tabId);
@@ -259,33 +361,16 @@ export const composerStore = {
   },
   clearActiveDraftAfterSend() { commit(ccore.clearActiveDraftAfterSend(state)); },
 
-  async restore(): Promise<boolean> {
-    const { state: restored, hadSavedState } = await restore.restoreAsync(() => true);
-    if (!restored.panes.length) {
-      commit(ccore.createInitialComposer());
-    } else {
-      if (!restored.panes[0].tabs.length) {
-        const d = ccore.createDraft({});
-        restored.panes[0].tabs.push(d);
-        restored.panes[0].activeTabId = d.id;
-      }
-      commit(restored as ComposerState);
-    }
-    (window as any).transferGeniePlugins?.setComposerDraft?.(ccore.getActiveDraft(state)?.id || '');
-    return hadSavedState;
+  restore() {
+    restorePromise ||= restoreWorkspace().finally(() => {
+      if (!workspaceStatus.ready) restorePromise = undefined;
+    });
+    return restorePromise;
   },
-  flush() { persistence.saveImmediate(state); },
-  syncFromStorage() {
-    const raw = persistence.load();
-    if (!raw) return;
-    try {
-      const next = core.normalizeRestoredState(JSON.parse(raw));
-      state.panes = next.panes;
-      state.layout = next.layout;
-      state.paneOrder = next.paneOrder;
-      state.layoutTree = next.layoutTree;
-      state.activePaneId = next.activePaneId;
-    } catch (e) { /* 损坏的存储，忽略 */ }
+  flush() {
+    clearTimeout(saveTimer);
+    if (workspaceStatus.ready && !workspaceStatus.transferring) return saveSnapshot(state);
+    return writeQueue;
   },
 };
 

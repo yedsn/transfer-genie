@@ -3,11 +3,48 @@ import '../src-ui/src/workspace/workspace-core.js';
 import '../src-ui/src/workspace/workspace-persistence.js';
 import '../src-ui/src/workspace/workspace-restore.js';
 import '../src-ui/src/workspace/workspace-drag.js';
+import '../src-ui/src/workspace/composer-core.js';
 
 const core = globalThis.transferGenieWorkspaceCore;
 const persistence = globalThis.transferGenieWorkspacePersistence;
 const restore = globalThis.transferGenieWorkspaceRestore;
 const drag = globalThis.transferGenieWorkspaceDrag;
+const composer = globalThis.transferGenieComposerCore;
+
+{
+  const initial = core.createInitialState({ tabs: [
+    { id: 'first', title: '同名', text: '第一份' },
+    { id: 'hidden', collapsed: true },
+    { id: 'second', title: '同名', text: '第二份', format: 'markdown', images: ['photo'] },
+  ] });
+  const paneId = initial.activePaneId;
+  const detached = core.detachTab(initial, 'second', { pinned: true });
+  assert.deepEqual(detached.panes[0].tabs.map(tab => tab.id), ['first', 'hidden']);
+  assert.equal(detached.detachedTabs[0].tab.text, '第二份');
+  assert.equal(core.detachTab(detached, 'second', {}), detached);
+  const restored = core.deserialize(core.serialize(detached));
+  assert.equal(core.attachTab(restored, 'second', { paneId, anchorId: 'gone' }), restored);
+  const returned = core.attachTab(restored, 'second');
+  assert.deepEqual(returned.panes[0].tabs.map(tab => tab.id), ['first', 'hidden', 'second']);
+  assert.deepEqual(core.getActiveTab(returned.panes[0]).images, ['photo']);
+  assert.equal(core.attachTab(returned, 'second'), returned);
+  const inserted = core.attachTab(restored, 'second', { paneId, anchorId: 'first', after: true });
+  assert.deepEqual(inserted.panes[0].tabs.map(tab => tab.id), ['first', 'second', 'hidden']);
+  const split = core.attachTab(restored, 'second', { paneId, zone: 'bottom' });
+  assert.equal(split.layoutTree.direction, 'vertical');
+  assert.equal(core.getActiveTab(core.findPane(split, split.activePaneId)).id, 'second');
+
+  const onlyVisible = core.detachTab(core.closeTab(initial, 'second'), 'first', {});
+  assert.equal(core.getActiveTab(onlyVisible.panes[0]).id, 'hidden');
+  assert.equal(onlyVisible.panes[0].tabs[0].collapsed, false);
+  const single = composer.createInitialComposer();
+  const last = composer.getActiveDraft(single);
+  const floated = composer.detachDraft(single, last.id, {}, { format: 'markdown' });
+  assert.equal(composer.getActiveDraft(floated).format, 'markdown');
+  assert.notEqual(composer.getActiveDraft(floated).id, last.id);
+  const newPane = core.attachTab(floated, last.id);
+  assert.equal(newPane.panes[0].tabs.at(-1).id, last.id);
+}
 
 // ---- 内存 localStorage 桩，供持久化测试 ----
 function makeMemoryStorage() {

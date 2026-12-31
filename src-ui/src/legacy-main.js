@@ -15853,6 +15853,15 @@ window.transferGenieLegacyFullscreen = {
 window.transferGenieSendHotkey = sendHotkey;
 window.transferGenieShortcutsEnabled = currentSettingsFormState.shortcutsEnabled !== false;
 window.transferGenieSendActiveDraft = function () { sendText(); };
+window.transferGenieSendDetachedDraft = async function (draft) {
+  if (!getActiveEndpoint()) throw new Error('请先选择存储空间');
+  const text = draft?.text || '';
+  if (!text.trim()) return;
+  const format = normalizeEditorFormat(draft.format);
+  await invoke('send_text', { text, format });
+  window.transferGenieComposer?.promptCloseSentDraft?.({ id: draft.id, text, format });
+  await loadMessages({ checkNew: true });
+};
 
 if (feedContent) {
   feedContent.addEventListener(
