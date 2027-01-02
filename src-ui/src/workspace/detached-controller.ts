@@ -53,10 +53,10 @@ async function closeEditor(label: string) {
   await editorInvoke("close_desktop_editor", { label });
 }
 
-async function openEditor(tab: DraftTab, geometry: DetachedDraft["window"], existing: boolean) {
+async function openEditor(tab: DraftTab, geometry: DetachedDraft["window"], existing: boolean, fromDrag = false) {
   const settings = (window as any).transferGenieVue?.store?.settingsForm;
   const label = await editorInvoke("open_desktop_editor", {
-    tab, initialGeometry: geometry, fromDrag: !existing,
+    tab, initialGeometry: geometry, fromDrag,
     settings: { sendHotkey: settings?.sendHotkey, shortcutsEnabled: settings?.shortcutsEnabled },
   });
   try {
@@ -76,10 +76,16 @@ async function openEditor(tab: DraftTab, geometry: DetachedDraft["window"], exis
   }
 }
 
-export function detachDesktopDraft(tabId: string, point: DragPoint) {
+export function detachDesktopDraft(tabId: string, point?: Pick<DragPoint, "x" | "y">) {
   enqueue(async () => {
     const tab = composerStore.getDraft(tabId);
-    if (tab) await openEditor(tab, { pinned: true, x: Math.round(point.x), y: Math.round(point.y) }, false);
+    if (!tab) return;
+    const geometry: DetachedDraft["window"] = { pinned: true };
+    if (point) {
+      geometry.x = Math.round(point.x);
+      geometry.y = Math.round(point.y);
+    }
+    await openEditor(tab, geometry, false, !!point);
   });
 }
 

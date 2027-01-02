@@ -307,6 +307,9 @@ function ctxAction(action: string) {
     case "rename":
       openRenameDialog(tabId);
       break;
+    case "detach":
+      if (canDetach) detachDesktopDraft(tabId);
+      break;
     case "splitRight":
       composerStore.splitTab(tabId, "right");
       break;
@@ -860,6 +863,7 @@ onUnmounted(() => {
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>
         <span>重命名</span>
       </button>
+      <button v-if="canDetach" class="cw-ctx-item" type="button" @click="ctxAction('detach')">在独立窗口中打开</button>
       <div class="cw-ctx-sep"></div>
       <button class="cw-ctx-item" type="button" :disabled="visibleTabs(ctxMenu.paneId).length <= 1" @click="ctxAction('collapse')">收起当前</button>
       <button class="cw-ctx-item" type="button" :disabled="visibleTabs(ctxMenu.paneId).length <= 1" @click="ctxAction('collapseOthers')">收起其他</button>

@@ -42,6 +42,64 @@ async function drag(page, source, target, ratio = 0.2) {
   await expect(page.locator('body > .cw-tab-sortable-fallback')).toHaveCount(0);
 }
 
+test('the tab context menu detaches the clicked draft after the window is ready', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 (Macintosh) Test' });
+    window.__TAURI_INTERNALS__ = { metadata: { currentWindow: { label: 'main' } } };
+    const snapshot = {
+      panes: [{ id: 'left', activeTabId: 'A', tabs: [
+        { id: 'A', title: '同名草稿', kind: 'draft', text: '正文 A', format: 'text' },
+        { id: 'B', title: '同名草稿', kind: 'draft', text: '# 正文 B', format: 'markdown', sourceRef: 'original.md' },
+      ] }],
+      activePaneId: 'left', layout: 'single', paneOrder: ['left'],
+    };
+    const requests = window.detachTest = {};
+    window.__TAURI__ = {
+      core: { invoke: async (command, args) => {
+        switch (command) {
+          case 'get_desktop_workspace': return { revision: 1, snapshot: JSON.stringify(snapshot) };
+          case 'save_desktop_workspace': return args.revision + 1;
+          case 'open_desktop_editor':
+            requests.open = args;
+            requests.openCount = (requests.openCount || 0) + 1;
+            return new Promise((resolve, reject) => {
+              requests.ready = () => resolve('draft-test');
+              requests.fail = () => reject(new Error('独立窗口加载失败'));
+            });
+          case 'activate_desktop_editor':
+            requests.activated = args.tab;
+            return { pinned: true, x: 36, y: 36 };
+          default: return null;
+        }
+      } },
+      event: { listen: async () => () => {} },
+    };
+  });
+  await page.goto('/');
+  const pane = leftPane(page);
+  const action = page.getByRole('button', { name: '在独立窗口中打开', exact: true });
+  const target = pane.locator('[data-tab-id="B"]');
+  await target.click({ button: 'right' });
+  await action.click();
+  await page.waitForFunction(() => window.detachTest.fail);
+  await page.evaluate(() => window.detachTest.fail());
+  await expect(page.locator('.composer-ws [role="alert"]')).toContainText('独立窗口加载失败');
+  await expect.poll(() => ids(pane)).toEqual(['A', 'B']);
+
+  await target.click({ button: 'right' });
+  await action.click();
+  await page.waitForFunction(() => window.detachTest.openCount === 2);
+  await expect.poll(() => ids(pane)).toEqual(['A', 'B']);
+  expect(await page.evaluate(() => window.detachTest.open)).toMatchObject({
+    tab: { id: 'B', text: '# 正文 B', format: 'markdown', sourceRef: 'original.md' },
+    initialGeometry: { pinned: true }, fromDrag: false,
+  });
+  await page.evaluate(() => window.detachTest.ready());
+  await expect.poll(() => ids(pane)).toEqual(['A']);
+  await expect(pane.locator('.cw-textarea')).toHaveValue('正文 A');
+  await expect.poll(() => page.evaluate(() => window.detachTest.activated?.id)).toBe('B');
+});
+
 test('collapse preserves drafts, restores individual tabs and survives reload', async ({ page }) => {
   await seed(page);
   const pane = leftPane(page);
@@ -49,6 +107,7 @@ test('collapse preserves drafts, restores individual tabs and survives reload', 
   await expect.poll(() => ids(pane)).toEqual(['A']);
   await expect(pane.getByRole('button', { name: '已收起 3 个' })).toBeVisible();
   await pane.locator('.cw-tab').click({ button: 'right' });
+  await expect(page.getByRole('button', { name: '在独立窗口中打开', exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: '收起当前', exact: true })).toBeDisabled();
   await page.locator('.cw-ctx-backdrop').click({ position: { x: 4, y: 4 } });
   await expect.poll(async () => (await saved(page)).panes[0].tabs.filter((t) => t.collapsed).length).toBe(3);
