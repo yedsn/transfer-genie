@@ -6,6 +6,10 @@ export const editorInvoke = (command: string, args?: Record<string, unknown>) =>
 export const editorListen = (event: string, handler: (payload: any) => void): Promise<() => void> => tauri.event.listen(event, ({ payload }: any) => handler(payload));
 export const canDetach = nativeWorkspace && /Macintosh|Windows/i.test(navigator.userAgent);
 
+export function editorOpacity(value: unknown) {
+  return typeof value === "number" && Number.isInteger(value) && value >= 40 && value <= 100 ? value : 100;
+}
+
 type Destination = { paneId: string; anchorId?: string; after?: boolean; zone?: string };
 export type DragPoint = { x: number; y: number; onMain: boolean; outsideMain: boolean; clientX: number; clientY: number; pressed: boolean; cancelled: boolean };
 export const incomingDrop = reactive<{ target: Destination | null }>({ target: null });
@@ -57,7 +61,10 @@ async function openEditor(tab: DraftTab, geometry: DetachedDraft["window"], exis
   const settings = (window as any).transferGenieVue?.store?.settingsForm;
   const label = await editorInvoke("open_desktop_editor", {
     tab, initialGeometry: geometry, fromDrag,
-    settings: { sendHotkey: settings?.sendHotkey, shortcutsEnabled: settings?.shortcutsEnabled },
+    settings: {
+      sendHotkey: settings?.sendHotkey, shortcutsEnabled: settings?.shortcutsEnabled,
+      backgroundOpacity: editorOpacity(detachedById(composerStore.state, tab.id)?.backgroundOpacity),
+    },
   });
   try {
     if (!existing && !await commitWorkspaceTransfer(state => detachDraftState(state, tab.id, geometry))) {
@@ -67,7 +74,7 @@ async function openEditor(tab: DraftTab, geometry: DetachedDraft["window"], exis
     if (!entry) throw new Error("草稿已关闭");
     sessions.set(tab.id, { label, revision: 0 });
     const actual = await editorInvoke("activate_desktop_editor", { label, tab: entry.tab });
-    composerStore.setDetachedGeometry(tab.id, actual);
+    composerStore.setDetachedWindow(tab.id, { window: actual });
   } catch (error) {
     sessions.delete(tab.id);
     await closeEditor(label);
@@ -115,6 +122,9 @@ export async function installDetachedEditors(hitTest: (point: DragPoint) => Dest
               if (!saved) throw new Error("保存草稿失败，请重试");
               session.revision = data.revision;
             }
+          } else if (action === "opacity") {
+            composerStore.setDetachedWindow(tabId, { backgroundOpacity: editorOpacity(data.value) });
+            await composerStore.flush();
           } else if (action === "return") {
             const target = data.point?.onMain ? hitTest(data.point) : null;
             if (data.point && !target) { await reply(); return; }
@@ -149,7 +159,7 @@ export async function installDetachedEditors(hitTest: (point: DragPoint) => Dest
     }),
     editorListen("desktop-editor-geometry", ({ tabId, label, payload }) => {
       if (sessions.get(tabId)?.label === label) enqueue(async () => {
-        if (sessions.get(tabId)?.label === label) composerStore.setDetachedGeometry(tabId, payload);
+        if (sessions.get(tabId)?.label === label) composerStore.setDetachedWindow(tabId, { window: payload });
       });
     }),
     editorListen("desktop-editor-lost", ({ tabId, label }) => enqueue(async () => {

@@ -56,6 +56,7 @@ export interface ComposerState {
 
 export interface DetachedDraft {
   tab: DraftTab;
+  backgroundOpacity?: number;
   window: { pinned: boolean; x?: number; y?: number; width?: number; height?: number };
 }
 
@@ -213,8 +214,8 @@ export const composerStore = {
     return state.panes.flatMap((p) => p.tabs).find((t) => t.id === tabId)
       || state.detachedTabs?.find((entry) => entry.tab.id === tabId)?.tab || null;
   },
-  setDetachedGeometry(tabId: string, geometry: DetachedDraft["window"]) {
-    commit({ ...state, detachedTabs: state.detachedTabs?.map(entry => entry.tab.id === tabId ? { ...entry, window: geometry } : entry) });
+  setDetachedWindow(tabId: string, changes: Partial<Pick<DetachedDraft, "window" | "backgroundOpacity">>) {
+    commit({ ...state, detachedTabs: state.detachedTabs?.map(entry => entry.tab.id === tabId ? { ...entry, ...changes } : entry) });
   },
   renameDraft(tabId: string, title: string) { commit(core.renameTab(state, tabId, title)); },
   collapseDraft(tabId: string) { commit(core.collapseTab(state, tabId)); },

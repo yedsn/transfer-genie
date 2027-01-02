@@ -1453,13 +1453,6 @@
   background: #fff;
   font: 13px/1.5 ui-monospace, monospace;
 }
-.detached-editor-shell { display: flex; flex-direction: column; height: 100dvh; background: var(--surface, #fff); }
-.detached-editor-header { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--line, #ddd); }
-.detached-editor-tab { margin-inline-end: auto; max-width: 72%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: grab; }
-.detached-editor-content { flex: 1; min-height: 0; display: flex; padding: 8px; }
-.detached-editor-content .cw-editor { flex: 1; min-height: 0; }
-.detached-editor-content .cw-textarea, .detached-editor-content .cw-md-wrap { flex: 1; min-height: 0; }
-.detached-editor-footer { display: flex; justify-content: flex-end; padding: 4px 8px 8px; }
 .cw-tab.is-incoming-before { box-shadow: inset 2px 0 #e56b2e; }
 .cw-tab.is-incoming-after { box-shadow: inset -2px 0 #e56b2e; }
 

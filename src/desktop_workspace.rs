@@ -192,6 +192,7 @@ pub(crate) async fn open_desktop_editor(
                 .inner_size(560.0, 420.0)
                 .min_inner_size(300.0, 220.0)
                 .decorations(false)
+                .transparent(true)
                 .visible(false)
                 .always_on_top(initial_geometry.pinned)
                 .build()
@@ -419,7 +420,7 @@ pub(crate) async fn desktop_editor_action(
     if !editor.active
         || !matches!(
             action.as_str(),
-            "edit" | "return" | "preview" | "send" | "close-sent"
+            "edit" | "opacity" | "return" | "preview" | "send" | "close-sent"
         )
     {
         return Err("草稿操作不可用".into());

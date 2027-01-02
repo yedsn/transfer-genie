@@ -1,11 +1,17 @@
 <script setup lang="ts">
 import { nextTick, onMounted, onUnmounted, ref } from "vue";
 import DraftEditor from "./DraftEditor.vue";
-import { captureWindowDrag, editorInvoke, editorListen, type DragPoint } from "./detached-controller";
+import { captureWindowDrag, editorOpacity, editorInvoke, editorListen, type DragPoint } from "./detached-controller";
 import type { DraftTab } from "./composer-store";
 
 const draft = ref<DraftTab>();
 const pinned = ref(true);
+const opacity = ref(100);
+const opacityOpen = ref(false);
+const opacityPanel = ref<HTMLElement>();
+const opacityTrigger = ref<HTMLButtonElement>();
+const slider = ref<HTMLInputElement>();
+const opacityError = ref("");
 const changingPin = ref(false);
 const active = ref(false);
 const busy = ref(false);
@@ -20,6 +26,25 @@ let savedRevision = 0;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let saveQueue = Promise.resolve();
 const replies = new Map<number, (error?: string) => void>();
+
+async function toggleOpacity() {
+  opacityOpen.value = !opacityOpen.value;
+  if (opacityOpen.value) {
+    await nextTick();
+    slider.value?.focus();
+  }
+}
+
+function dismissOpacity(event: Event) {
+  if (!opacityPanel.value?.contains(event.target as Node)) opacityOpen.value = false;
+}
+
+async function saveOpacity(value: number) {
+  opacity.value = value;
+  opacityError.value = "";
+  try { await request("opacity", { value }); }
+  catch { if (opacity.value === value) opacityError.value = "背景不透明度未能保存"; }
+}
 
 function request(action: string, data: Record<string, unknown> = {}) {
   const request = ++requestCounter;
@@ -126,6 +151,8 @@ async function togglePinned() {
 }
 
 onMounted(async () => {
+  document.addEventListener("pointerdown", dismissOpacity, true);
+  document.addEventListener("focusin", dismissOpacity);
   try {
     listeners.push(...await Promise.all([
       editorListen("desktop-editor-activate", tab => { draft.value = tab; active.value = true; }),
@@ -142,6 +169,7 @@ onMounted(async () => {
     const session = await editorInvoke("read_desktop_editor");
     draft.value = session.tab;
     pinned.value = session.geometry.pinned;
+    opacity.value = editorOpacity(session.settings?.backgroundOpacity);
     active.value = session.active;
     (window as any).transferGenieComposer = {
       getSendHotkey: () => session.settings?.sendHotkey ?? "enter",
@@ -153,6 +181,8 @@ onMounted(async () => {
   } catch (reason) { error.value = String(reason); }
 });
 onUnmounted(() => {
+  document.removeEventListener("pointerdown", dismissOpacity, true);
+  document.removeEventListener("focusin", dismissOpacity);
   clearTimeout(timer);
   keepSentDraft();
   cancelDrag?.();
@@ -161,25 +191,52 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section class="detached-editor-shell">
+  <section class="detached-editor-shell" :style="{ '--paper-opacity': opacity / 100 }">
     <header class="detached-editor-header" @mousedown.self.left="editorInvoke('move_desktop_editor').catch(() => {})">
-      <button class="cw-tab is-active detached-editor-tab" type="button" title="拖回主窗口" @pointerdown="startReturn">{{ draft?.title || '草稿' }}</button>
-      <button class="cw-btn cw-btn-icon" type="button" :disabled="!active || changingPin" :aria-pressed="pinned" :title="pinned ? '解除置顶' : '置顶'" :aria-label="pinned ? '解除置顶' : '置顶'" @click="togglePinned">
-        <svg viewBox="0 0 24 24" width="17" height="17" :fill="pinned ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M8 3h8l-1 7 3 4v2H6v-2l3-4zM12 16v6"/></svg>
+      <button class="detached-editor-tab" type="button" title="拖回主窗口" @pointerdown="startReturn" @keydown.enter.prevent="complete('return')" @keydown.space.prevent="complete('return')">
+        <svg viewBox="0 0 12 18" width="12" height="18" fill="currentColor" aria-hidden="true">
+          <circle v-for="n in 6" :key="n" :cx="n % 2 ? 3.5 : 8.5" :cy="3.5 + Math.floor((n - 1) / 2) * 5.5" r="1.25" />
+        </svg>
+        <span>{{ draft?.title || '草稿' }}</span>
       </button>
-      <button class="cw-btn cw-btn-icon" type="button" :disabled="!active || busy" title="关闭并收回" aria-label="关闭并收回" @click="complete('return')">×</button>
+      <div class="opacity-control" ref="opacityPanel" @keydown.esc.stop.prevent="opacityOpen = false; opacityTrigger?.focus()">
+        <button ref="opacityTrigger" class="window-action opacity-trigger" type="button" :disabled="!active" :aria-expanded="opacityOpen" aria-controls="opacity-panel" aria-label="背景不透明度" :title="'背景不透明度 ' + opacity + '%'" @click="toggleOpacity">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 0 0 17Z" fill="currentColor"/></svg>
+          <span v-if="opacity < 100">{{ opacity }}%</span>
+        </button>
+        <div v-show="opacityOpen" id="opacity-panel" class="opacity-panel">
+          <label for="paper-opacity">背景不透明度</label>
+          <output for="paper-opacity">{{ opacity }}%</output>
+          <input ref="slider" id="paper-opacity" type="range" min="40" max="100" step="1" v-model.number="opacity" :aria-valuetext="opacity + '%'" @change="saveOpacity(opacity)" />
+          <button type="button" @click="saveOpacity(50)">半透明</button>
+          <button type="button" @click="saveOpacity(100)">完全不透明</button>
+        </div>
+      </div>
+      <button class="window-action pin-action" type="button" :disabled="!active || changingPin" :aria-pressed="pinned" :title="pinned ? '解除置顶' : '置顶'" :aria-label="pinned ? '解除置顶' : '置顶'" @click="togglePinned">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h8l-1 7 3 4v2H6v-2l3-4zM12 16v6" :fill="pinned ? 'currentColor' : 'none'"/></svg>
+      </button>
+      <button class="window-action close-action" type="button" :disabled="!active || busy" title="关闭并收回" aria-label="关闭并收回" @click="complete('return')">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg>
+      </button>
     </header>
+    <div v-if="opacityError" class="cw-ai-error" role="alert">
+      {{ opacityError }} <button type="button" @click="saveOpacity(opacity)">重试保存</button>
+    </div>
     <div v-if="error" class="cw-ai-error" role="alert">{{ error }} <button type="button" @click="save().catch(() => {})">重试保存</button></div>
-    <div class="detached-editor-content" :inert="!active || busy || sentCountdown > 0">
-      <DraftEditor v-if="draft" :draft="draft" pane-id="detached" :update-draft="updateDraft" detached is-active />
+    <div class="detached-editor-content" :class="{ 'is-sent': sentCountdown }" :inert="!active || busy || sentCountdown > 0">
+      <DraftEditor v-if="draft" :draft="draft" pane-id="detached" :update-draft="updateDraft" detached is-active>
+        <template #actions>
+          <button type="button" class="cw-btn cw-btn-primary detached-send" :disabled="!active || busy" @click="complete('send')">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="m21 3-6 18-4-8-8-4zM11 13 21 3"/></svg>
+            发送
+          </button>
+        </template>
+      </DraftEditor>
     </div>
     <footer v-if="sentCountdown" class="detached-editor-footer" @keydown.enter.prevent="closeSentDraft" @keydown.esc.prevent.stop="keepSentDraft">
       <span role="status">发送完毕，{{ sentCountdown }} 秒后关闭标签</span>
       <button class="cw-btn" type="button" @click="keepSentDraft">保留</button>
       <button class="cw-btn cw-btn-danger detached-send-confirm" type="button" @click="closeSentDraft">关闭</button>
-    </footer>
-    <footer v-else class="detached-editor-footer">
-      <button type="button" class="cw-btn cw-btn-primary" :disabled="!active || busy" @click="complete('send')">发送</button>
     </footer>
   </section>
 </template>

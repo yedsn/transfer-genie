@@ -1066,7 +1066,7 @@ function setFormat(format: DraftFormat) {
 
 <template>
   <div class="cw-editor" :data-draft-id="draft.id" :data-pane-id="paneId">
-    <div class="cw-ai-bar">
+    <div v-if="!detached || canRunAi" class="cw-ai-bar">
       <button class="cw-ai-prompt-button" type="button" :disabled="aiBusy || !canRunAi" @click="openAiPromptDialog" title="输入提示词" aria-label="输入提示词">
         <img src="/icons/ai.svg" alt="" aria-hidden="true" />
       </button>
@@ -1264,7 +1264,10 @@ function setFormat(format: DraftFormat) {
       </div>
     </div>
     <div class="cw-editor-foot">
-      <button v-if="isMarkdown" type="button" class="cw-btn" @pointerdown.prevent @click="chooseImages">插入图片</button>
+      <button v-if="isMarkdown" type="button" class="cw-btn insert-image" title="插入图片" aria-label="插入图片" @pointerdown.prevent @click="chooseImages">
+        <svg v-if="detached" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="1.6"/><path d="m4 18 5-5 3 3 4-5 5 6"/></svg>
+        <span>插入图片</span>
+      </button>
       <span v-if="imageError" class="cw-ai-error" role="alert">{{ imageError }}</span>
       <div class="cw-fmt-toggle">
         <div class="cw-fmt-indicator" :class="{ 'is-md': isMarkdown }"></div>
@@ -1277,6 +1280,7 @@ function setFormat(format: DraftFormat) {
           <span>Markdown</span>
         </label>
       </div>
+      <slot name="actions" />
       <span v-if="!detached" class="cw-hint">拖入消息卡可新建草稿</span>
     </div>
   </div>
